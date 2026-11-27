@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>スマホの分身</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='20' y='6' width='24' height='52' rx='6' fill='%23333' transform='rotate(18 32 32)'/%3E%3Crect x='23' y='11' width='18' height='42' rx='3' fill='%2378b4ff' transform='rotate(18 32 32)'/%3E%3C/svg%3E">
+<style>
+  :root { --ink: #2d2a32; --soft: rgba(255,255,255,.9); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body {
+    font-family: "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", sans-serif; color: var(--ink);
+    background: radial-gradient(ellipse at 50% 40%, #f4f1fb 0%, #dcd6ea 60%, #bfb7d3 100%);
+  }
+  [hidden] { display: none !important; }
+  #cv { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  #cv.drag { cursor: grabbing; }
+  .top { position: fixed; top: 14px; left: 16px; right: 16px; display: flex; justify-content: space-between; align-items: center; pointer-events: none; }
+  .title { font-weight: 700; font-size: 18px; letter-spacing: .05em; }
+  .badge { pointer-events: auto; background: var(--soft); border: 0; border-radius: 999px; padding: 7px 14px 7px 11px; font: inherit; font-size: 14px; font-weight: 700; color: var(--ink); display: flex; gap: 8px; align-items: center; box-shadow: 0 2px 8px rgba(40,30,70,.15); cursor: pointer; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #b9b2c9; }
+  .dot.on { background: #3fbf5f; box-shadow: 0 0 0 3px rgba(63,191,95,.25); }
+  .dot.wait { background: #e2a93b; }
+  .panel { position: fixed; left: 24px; top: 50%; transform: translateY(-50%); background: #fff; border-radius: 18px; padding: 16px; width: 250px; box-shadow: 0 8px 30px rgba(40,30,70,.2); text-align: center; }
+  .panel .qr { width: 210px; height: 210px; margin: 0 auto; }
+  .qr svg { width: 100%; height: 100%; display: block; }
+  .panel p { margin: 8px 0 0; font-size: 13px; line-height: 1.6; color: #5a5468; }
+  .panel b.code { font-size: 18px; letter-spacing: .12em; color: var(--ink); }
+  .bottom { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  .chip { background: var(--soft); border-radius: 999px; padding: 6px 14px; font-size: 13px; box-shadow: 0 2px 8px rgba(40,30,70,.12); white-space: nowrap; }
+  button.chip { border: 0; font: inherit; font-size: 13px; font-weight: 700; color: var(--ink); cursor: pointer; }
+  .toast { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 9px 18px; border-radius: 999px; font-weight: 700; opacity: 0; transition: opacity .3s; pointer-events: none; }
+  .toast.show { opacity: 1; }
+  @media (max-width: 700px) { .panel { left: 50%; top: auto; bottom: 60px; transform: translateX(-50%); } }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div class="top">
+  <span class="title">スマホの分身</span>
+  <button class="badge" id="connBadge"><span class="dot" id="dot"></span><span id="connText">準備中…</span></button>
+</div>
+<div class="panel" id="panel">
+  <div class="qr" id="qr"></div>
+  <p>スマホのカメラで読み取ると<br>手元のスマホとつながります</p>
+  <p id="codeLine">接続の準備中…</p>
+</div>
+<div class="bottom">
+  <button class="chip" id="centerBtn">正面合わせ（F）</button>
+  <span class="chip" id="angles">α – β – γ –</span>
+  <span class="chip" id="hint">スマホがないときはドラッグで回せます</span>
+</div>
+<div class="toast" id="toast"></div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.149.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.149.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+const $ = id => document.getElementById(id);
+const STORE_KEY = 'bunshin.v1';
+const PEER_PREFIX = 'bunshin-sumaho-';
+const store = (() => { try { return JSON.parse(localStorage.getItem(STORE_KEY)) || {}; } catch { return {}; } })();
+const saveStore = () => { try { localStorage.setItem(STORE_KEY, JSON.stringify(store)); } catch {} };
+
+// ───────── 描画 ─────────
+const canvas = $('cv');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputEncoding = THREE.sRGBEncoding;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 200);
+camera.position.set(0, 1.5, 42);
+camera.lookAt(0, 0, 0);
+
+const key = new THREE.DirectionalLight(0xffffff, 1.2);
+key.position.set(-10, 20, 14); key.castShadow = true;
+key.shadow.mapSize.set(1024, 1024);
+Object.assign(key.shadow.camera, { left: -14, right: 14, top: 14, bottom: -14, near: 1, far: 60 });
+scene.add(key, new THREE.AmbientLight(0xffffff, 0.25));
+
+
+// ───────── スマホの模型（単位はcm。x=右, y=上端, z=画面の外向き） ─────────
+const PW = 7.3, PH = 15.4, PD = 0.85, R = 0.9;
+const phone = new THREE.Group();
+scene.add(phone);
+
+const bodyMat = new THREE.MeshPhysicalMaterial({ color: 0xc9d6ea, metalness: 0.35, roughness: 0.32, clearcoat: 1, clearcoatRoughness: 0.15 });
+const body = new THREE.Mesh(new RoundedBoxGeometry(PW, PH, PD, 6, 0.38), bodyMat);
+body.castShadow = true; phone.add(body);
+
+// 角の丸い板（画面・カメラ台座用）
+function roundedPlate(w, h, r, depth) {
+  const s = new THREE.Shape(), x = -w / 2, y = -h / 2;
+  s.moveTo(x + r, y); s.lineTo(x + w - r, y); s.quadraticCurveTo(x + w, y, x + w, y + r);
+  s.lineTo(x + w, y + h - r); s.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  s.lineTo(x + r, y + h); s.quadraticCurveTo(x, y + h, x, y + h - r);
+  s.lineTo(x, y + r); s.quadraticCurveTo(x, y, x + r, y);
+  if (!depth) return new THREE.ShapeGeometry(s, 12);
+  return new THREE.ExtrudeGeometry(s, { depth, bevelEnabled: true, bevelThickness: 0.04, bevelSize: 0.04, bevelSegments: 3, curveSegments: 12 });
+}
+function fitUV(g, w, h) {
+  const p = g.attributes.position, uv = [];
+  for (let i = 0; i < p.count; i++) uv.push(p.getX(i) / w + 0.5, p.getY(i) / h + 0.5);
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  return g;
+}
+// 前面のガラス（黒いふち）
+const glass = new THREE.Mesh(roundedPlate(PW - 0.12, PH - 0.12, R - 0.05), new THREE.MeshPhysicalMaterial({ color: 0x0b0b10, roughness: 0.08, metalness: 0, clearcoat: 1 }));
+glass.position.z = PD / 2 + 0.003; phone.add(glass);
+
+// 画面（壁紙＋時計）
+const SW = PW - 0.6, SH = PH - 0.6;
+const scr = document.createElement('canvas'); scr.width = 540; scr.height = Math.round(540 * SH / SW);
+const scrTex = new THREE.CanvasTexture(scr); scrTex.encoding = THREE.sRGBEncoding; scrTex.anisotropy = 8;
+const screen = new THREE.Mesh(fitUV(roundedPlate(SW, SH, R - 0.3), SW, SH), new THREE.MeshBasicMaterial({ map: scrTex, toneMapped: false }));
+screen.position.z = PD / 2 + 0.006; phone.add(screen);
+// 画面の映り込み（うっすら光沢）
+const shine = new THREE.Mesh(roundedPlate(SW, SH, R - 0.3), new THREE.MeshPhysicalMaterial({ color: 0x000000, roughness: 0.05, transparent: true, opacity: 0.18, envMapIntensity: 1.4 }));
+shine.position.z = PD / 2 + 0.009; phone.add(shine);
+// パンチホールのインカメラ
+const punch = new THREE.Mesh(new THREE.CircleGeometry(0.17, 24), new THREE.MeshBasicMaterial({ color: 0x050507 }));
+punch.position.set(0, PH / 2 - 0.75, PD / 2 + 0.012); phone.add(punch);
+
+function drawScreen() {
+  const c = scr.getContext('2d'), w = scr.width, h = scr.height;
+  const g = c.createLinearGradient(0, 0, w * 0.4, h);
+  g.addColorStop(0, '#7f6cf0'); g.addColorStop(0.5, '#4f8ff7'); g.addColorStop(1, '#3fd1c4');
+  c.fillStyle = g; c.fillRect(0, 0, w, h);
+  // 柔らかい丸の模様
+  c.globalAlpha = 0.18; c.fillStyle = '#fff';
+  [[0.15, 0.62, 0.35], [0.85, 0.78, 0.45], [0.7, 0.35, 0.22], [0.3, 0.95, 0.25]].forEach(([x, y, r]) => { c.beginPath(); c.arc(x * w, y * h, r * w, 0, Math.PI * 2); c.fill(); });
+  c.globalAlpha = 1;
+  const now = new Date(), hh = String(now.getHours()).padStart(2, '0'), mm = String(now.getMinutes()).padStart(2, '0');
+  // ステータスバー
+  c.fillStyle = 'rgba(255,255,255,.95)'; c.font = '600 26px "BIZ UDPGothic", sans-serif'; c.textBaseline = 'middle';
+  c.fillText(`${hh}:${mm}`, 40, 46);
+  c.fillRect(w - 64, 36, 28, 18); c.fillRect(w - 36, 41, 4, 8); // 電池
+  for (let i = 0; i < 4; i++) c.fillRect(w - 120 + i * 9, 54 - (i + 1) * 5, 6, (i + 1) * 5); // 電波
+  // 時計
+  c.textAlign = 'center';
+  c.font = '300 150px "BIZ UDPGothic", "Yu Gothic UI", sans-serif';
+  c.fillText(`${hh}:${mm}`, w / 2, h * 0.24);
+  const wd = '日月火水木金土'[now.getDay()];
+  c.font = '500 32px "BIZ UDPGothic", sans-serif';
+  c.fillText(`${now.getMonth() + 1}月${now.getDate()}日（${wd}）`, w / 2, h * 0.24 + 105);
+  // 上端の目印（向きが分かるように）
+  c.globalAlpha = 0.9;
+  c.font = '600 28px "BIZ UDPGothic", sans-serif'; c.fillText('▲ 上', w / 2, h * 0.5);
+  // 下のアプリ置き場
+  const icons = ['#ffd166', '#ef476f', '#06d6a0', '#ffffff'];
+  icons.forEach((col, i) => {
+    const x = w * (0.2 + i * 0.2), y = h * 0.88, s = 74;
+    c.fillStyle = col; c.globalAlpha = 0.92; c.beginPath(); c.roundRect ? c.roundRect(x - s / 2, y - s / 2, s, s, 22) : c.rect(x - s / 2, y - s / 2, s, s); c.fill();
+  });
+  c.globalAlpha = 1; c.textAlign = 'left';
+  // ホームバー
+  c.fillStyle = 'rgba(255,255,255,.85)'; c.fillRect(w / 2 - 70, h - 26, 140, 7);
+  scrTex.needsUpdate = true;
+}
+drawScreen(); setInterval(drawScreen, 1000);
+
+// 背面のカメラ（左上）
+const camMat = new THREE.MeshPhysicalMaterial({ color: 0x1c1d22, metalness: 0.6, roughness: 0.25, clearcoat: 1 });
+const camBase = new THREE.Mesh(roundedPlate(2.4, 3.6, 0.8, 0.18), camMat);
+camBase.rotation.y = Math.PI; camBase.position.set(PW / 2 - 1.55, PH / 2 - 2.25, -PD / 2 + 0.02); phone.add(camBase);
+const lensMat = new THREE.MeshPhysicalMaterial({ color: 0x05060a, metalness: 0.2, roughness: 0.05, clearcoat: 1 });
+const ringMat = new THREE.MeshStandardMaterial({ color: 0x9aa0aa, metalness: 1, roughness: 0.25 });
+[[0, 0.85], [0, -0.85]].forEach(([dx, dy]) => {
+  const ring = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.62, 0.14, 32), ringMat);
+  ring.rotation.x = Math.PI / 2; ring.position.set(PW / 2 - 1.55 + dx, PH / 2 - 2.25 + dy, -PD / 2 - 0.22); phone.add(ring);
+  const lens = new THREE.Mesh(new THREE.CircleGeometry(0.46, 32), lensMat);
+  lens.rotation.y = Math.PI; lens.position.set(ring.position.x, ring.position.y, -PD / 2 - 0.295); phone.add(lens);
+});
+const flash = new THREE.Mesh(new THREE.CircleGeometry(0.2, 20), new THREE.MeshStandardMaterial({ color: 0xfff3d0, emissive: 0x332a10 }));
+flash.rotation.y = Math.PI; flash.position.set(PW / 2 - 3.2, PH / 2 - 1.4, -PD / 2 - 0.003); phone.add(flash);
+// 右側面のボタン
+const btnMat = new THREE.MeshStandardMaterial({ color: 0xb4c0d4, metalness: 0.6, roughness: 0.3 });
+[[3.6, 1.6], [0.6, 2.4]].forEach(([y, len]) => {
+  const b = new THREE.Mesh(new RoundedBoxGeometry(0.16, len, 0.34, 3, 0.07), btnMat);
+  b.position.set(PW / 2 + 0.05, y, 0); phone.add(b);
+});
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false); camera.aspect = w / h;
+  // 縦長のスマホが回っても収まる距離
+  const vf = camera.fov * Math.PI / 180, hf = 2 * Math.atan(Math.tan(vf / 2) * camera.aspect);
+  const need = 19;  // 対角線＋余白
+  const d = Math.max(need / 2 / Math.tan(vf / 2), need / 2 / Math.tan(hf / 2));
+  const el = 18 * Math.PI / 180;
+  camera.position.set(0, Math.sin(el) * d, Math.cos(el) * d); camera.lookAt(0, 0, 0);
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+// ───────── 向きの計算 ─────────
+// スマホから届くのは「端末→地球（東・北・上）」の回転。
+// 画面の座標（右・上・手前）へは、上→y、北→-z、東→x に置きかえる（x軸まわりに -90°）。
+const qEarthToView = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
+const qYaw = new THREE.Quaternion();          // 正面合わせの補正（y軸まわり）
+const qRaw = new THREE.Quaternion();          // 補正前（画面の座標）
+const qTarget = new THREE.Quaternion();
+const qDrag = new THREE.Quaternion();         // マウスで回す用
+let hasPhoneData = false, needCenter = true, lastAngles = null;
+
+function setFromPhone(q) {
+  qRaw.set(q[0], q[1], q[2], q[3]);
+  qRaw.premultiply(qEarthToView);
+  if (needCenter) { center(); needCenter = false; }
+  hasPhoneData = true;
+}
+// 今の向きの「水平方向」を正面（画面の奥）へそろえる。傾きはそのまま。
+function center() {
+  const back = new THREE.Vector3(0, 0, -1).applyQuaternion(qRaw);   // 背面カメラの向き
+  const top = new THREE.Vector3(0, 1, 0).applyQuaternion(qRaw);     // 上端の向き
+  // 縦に持っていれば背面の向き、平らに持っていれば上端の向きを使う
+  const v = Math.hypot(back.x, back.z) > 0.5 ? back : top;
+  const yaw = Math.atan2(-v.x, -v.z);   // v を -z へ向けるための角度
+  qYaw.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -yaw);
+}
+$('centerBtn').onclick = () => { if (hasPhoneData) center(); else qDrag.identity(); toast('正面を合わせました'); };
+addEventListener('keydown', e => { if (e.key === 'f' || e.key === 'F') $('centerBtn').click(); });
+
+// マウスで回す（スマホ未接続のときの確認用）
+let drag = null;
+canvas.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY }; canvas.setPointerCapture(e.pointerId); canvas.classList.add('drag'); });
+canvas.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag = { x: e.clientX, y: e.clientY };
+  const q = new THREE.Quaternion();
+  q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), dx * 0.01); qDrag.premultiply(q);
+  q.setFromAxisAngle(new THREE.Vector3(1, 0, 0), dy * 0.01); qDrag.premultiply(q);
+});
+const endDrag = () => { drag = null; canvas.classList.remove('drag'); };
+canvas.addEventListener('pointerup', endDrag); canvas.addEventListener('pointercancel', endDrag);
+
+// ───────── 接続（PeerJS） ─────────
+const ID_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789';
+const newCode = () => Array.from({ length: 6 }, () => ID_CHARS[Math.floor(Math.random() * ID_CHARS.length)]).join('');
+let peer = null, conn = null, code = store.code || newCode(), idRetries = 0;
+
+function setConn(state, text) { $('dot').className = 'dot' + (state ? ' ' + state : ''); $('connText').textContent = text; }
+function drawQR() {
+  const url = new URL('phone.html#' + code, location.href).href;
+  const qr = qrcode(0, 'M'); qr.addData(url); qr.make();
+  $('qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+  $('codeLine').innerHTML = `接続コード <b class="code">${code}</b>`;
+}
+function startPeer() {
+  setConn('wait', '接続の準備中…');
+  peer = new Peer(PEER_PREFIX + code, { debug: 0 });
+  peer.on('open', () => { store.code = code; saveStore(); idRetries = 0; drawQR(); if (!conn) setConn('wait', 'スマホ未接続'); });
+  peer.on('connection', c => {
+    c.on('open', () => {
+      if (conn && conn !== c) conn.close();
+      conn = c; needCenter = true; setConn('on', 'スマホ接続中'); $('panel').hidden = true; $('hint').hidden = true;
+      toast('スマホがつながりました');
+    });
+    c.on('data', d => {
+      if (!d || typeof d !== 'object') return;
+      if (d.t === 'q' && Array.isArray(d.q)) { setFromPhone(d.q); lastAngles = d.a; }
+      else if (d.t === 'center') { if (hasPhoneData) center(); toast('正面を合わせました'); }
+    });
+    c.on('close', () => { if (conn === c) { conn = null; hasPhoneData = false; setConn('wait', 'スマホ未接続'); $('panel').hidden = false; $('hint').hidden = false; toast('スマホとの接続が切れました'); } });
+    c.on('error', () => {});
+  });
+  peer.on('disconnected', () => setTimeout(() => { if (peer && !peer.destroyed && peer.disconnected) peer.reconnect(); }, 1500));
+  peer.on('error', e => {
+    if (e.type === 'unavailable-id') { peer.destroy(); if (++idRetries > 3) { code = newCode(); idRetries = 0; } setTimeout(startPeer, 2000); }
+    else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) {
+      setConn('', '接続サーバーに届きません（再試行中）');
+      setTimeout(() => { if (peer.destroyed) startPeer(); else if (peer.disconnected) peer.reconnect(); }, 4000);
+    }
+  });
+}
+$('connBadge').onclick = () => { if (!conn) $('panel').hidden = !$('panel').hidden; };
+
+let toastT = 0;
+function toast(t) { const el = $('toast'); el.textContent = t; el.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('show'), 2000); }
+
+// ───────── ループ ─────────
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (hasPhoneData) qTarget.copy(qYaw).multiply(qRaw);
+  else qTarget.copy(qDrag);
+  phone.quaternion.slerp(qTarget, 1 - Math.exp(-dt * 25));   // わずかになめらかに
+  if (lastAngles) $('angles').textContent = `α ${lastAngles[0]}°　β ${lastAngles[1]}°　γ ${lastAngles[2]}°`;
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(frame);
+startPeer();
+
+window.__dbg = { setFromPhone, center, phone, get conn() { return conn; } };
+</script>
+</body>
+</html>
