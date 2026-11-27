@@ -51,7 +51,7 @@
   <p id="codeLine">接続の準備中…</p>
 </div>
 <div class="bottom">
-  <span class="seg" id="objSeg"><button data-o="phone">スマホ</button><button data-o="jelly">ゼリー板</button><button data-o="water">水のケース</button></span>
+  <span class="seg" id="objSeg"><button data-o="phone">スマホ</button><button data-o="jelly">ゼリー板</button><button data-o="water">水のケース</button><button data-o="broken">壊れたスマホ</button></span>
   <button class="chip" id="centerBtn">正面合わせ（F）</button>
   <span class="chip" id="angles">α – β – γ –</span>
   <span class="chip" id="hint">スマホがないときはドラッグで回せます</span>
@@ -409,6 +409,8 @@ function updateJelly(dt) {
   }
   prevPressIds = pressIds;
   // 小刻みに計算（ばね＋張力＋減衰＋回転の慣性）
+  const holdW = new Float32Array(NX * NY);
+  for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++) holdW[j * NX + i] = hold(-PW / 2 + i * dx, -PH / 2 + j * dy);
   const steps = 4, h = Math.min(dt, 0.05) / steps;
   const K = 300, T = 900, C = 4.5, INERT = 0.9;
   const ax = clamp(rot.a.x, -80, 80), ay = clamp(rot.a.y, -80, 80);   // 急すぎる変化は頭打ち
@@ -419,7 +421,7 @@ function updateJelly(dt) {
       const lap = l / (dx * dy);
       const inertia = -(ax * y - ay * x) * INERT;       // 回転が変わると、遅れてたわむ
       // 手で持っているところ（m が小さい）は、強いばねで 0 に引き戻す
-      const m = hold(x, y);
+      const m = holdW[k];
       const acc = (-K * w[k] + T * lap * 0.01 - C * v[k] + inertia) * m + (1 - m) * (-2500 * w[k] - 90 * v[k]);
       v[k] += acc * h;
     }
@@ -433,6 +435,7 @@ function updateJelly(dt) {
     let dent = 0;
     for (const c of contacts) {
       const d2 = (x - c.x) ** 2 + (y - c.y) ** 2, s2 = c.r * c.r;
+      if (d2 > s2 * 14) continue;
       const shape = Math.exp(-d2 / s2) - 0.28 * Math.exp(-d2 / (s2 * 3.2));   // へこみ＋まわりの盛り上がり
       dent += c.depth * shape * (c.front ? fw : 1 - fw) * (c.front ? -1 : 1);
     }
@@ -582,21 +585,251 @@ function updateWater(dt, now) {
 }
 let prevWaterIds = new Set();
 
+// ── 壊れたスマホ ──
+// 右上の角が欠け、切れたコードが飛び出して放電している。画面は割れて一部がはがれ、映像が乱れる。
+const UP0 = new THREE.Vector3(0, 1, 0);
+const copperMat = new THREE.MeshStandardMaterial({ color: new THREE.Color(0xd98a3d).convertSRGBToLinear(), metalness: 0.9, roughness: 0.3, emissive: 0x2a1200 });
+const broken = (() => {
+  const group = new THREE.Group(); group.visible = false; phone.add(group);
+  const a = PW / 2, b = PH / 2, r = 0.9;
+  // 欠けた角のギザギザ（右の辺 → 上の辺）
+  const JAG = [[a, b - 4.3], [a - 0.45, b - 3.7], [a - 0.2, b - 3.2], [a - 0.95, b - 2.8], [a - 0.7, b - 2.2], [a - 1.55, b - 1.75], [a - 1.3, b - 1.1], [a - 2.2, b - 0.8], [a - 2.55, b - 0.25], [a - 3.3, b]];
+  function outlineShape(sx = 1, sy = 1) {
+    const s = new THREE.Shape(), X = v => v * sx, Y = v => v * sy;
+    s.moveTo(X(-a + r), Y(-b)); s.lineTo(X(a - r), Y(-b)); s.quadraticCurveTo(X(a), Y(-b), X(a), Y(-b + r));
+    JAG.forEach(([x, y]) => s.lineTo(X(x), Y(y)));
+    s.lineTo(X(-a + r), Y(b)); s.quadraticCurveTo(X(-a), Y(b), X(-a), Y(b - r));
+    s.lineTo(X(-a), Y(-b + r)); s.quadraticCurveTo(X(-a), Y(-b), X(-a + r), Y(-b));
+    return s;
+  }
+  // 本体（欠けた形を押し出す）。ふちは金属、割れ口は暗い
+  const bev = 0.06;
+  const bodyGeo = new THREE.ExtrudeGeometry(outlineShape(), { depth: PD - 2 * bev, bevelEnabled: true, bevelThickness: bev, bevelSize: bev, bevelSegments: 2, curveSegments: 8 });
+  const body = new THREE.Mesh(bodyGeo, [bodyMat, new THREE.MeshStandardMaterial({ color: 0x8a919c, metalness: 0.7, roughness: 0.45 })]);
+  body.position.z = -PD / 2 + bev; body.castShadow = true; group.add(body);
+  // 割れ口から見える中身（基板の断面）
+  const pcbMat = new THREE.MeshStandardMaterial({ color: new THREE.Color(0x1f5a34).convertSRGBToLinear(), roughness: 0.7, metalness: 0.1 });
+  for (let i = 0; i < JAG.length - 1; i++) {
+    const [x1, y1] = JAG[i], [x2, y2] = JAG[i + 1], len = Math.hypot(x2 - x1, y2 - y1);
+    const m = new THREE.Mesh(new THREE.BoxGeometry(len, 0.12, PD * 0.55), pcbMat);
+    m.position.set((x1 + x2) / 2 - (y2 - y1) / len * 0.05, (y1 + y2) / 2 + (x2 - x1) / len * 0.05, 0);
+    m.rotation.z = Math.atan2(y2 - y1, x2 - x1); group.add(m);
+  }
+  // 前面のガラス（黒）と画面
+  const glassB = new THREE.Mesh(new THREE.ShapeGeometry(outlineShape(0.985, 0.992), 10), new THREE.MeshPhysicalMaterial({ color: 0x0b0b10, roughness: 0.08, clearcoat: 1 }));
+  glassB.position.z = PD / 2 + 0.003; group.add(glassB);
+  const cv = document.createElement('canvas'); cv.width = 540; cv.height = Math.round(540 * SH / SW);
+  const tex = new THREE.CanvasTexture(cv); tex.encoding = THREE.sRGBEncoding;
+  const scrGeo = fitUV(new THREE.ShapeGeometry(outlineShape(SW / PW, SH / PH), 10), SW, SH);
+  const scr = new THREE.Mesh(scrGeo, new THREE.MeshBasicMaterial({ map: tex, toneMapped: false }));
+  scr.position.z = PD / 2 + 0.006; group.add(scr);
+  // ひび（固定）: 欠けた角の近くを中心に放射状に
+  const rnd = (() => { let s = 7; return () => (s = (s * 16807) % 2147483647) / 2147483647; })();
+  const W = cv.width, H = cv.height, toPx = (x, y) => [(x / SW + 0.5) * W, (0.5 - y / SH) * H];
+  const [ix, iy] = toPx(a - 2.6, b - 2.9);
+  const cracks = [];
+  for (let k = 0; k < 13; k++) {
+    let ang = k / 13 * Math.PI * 2 + rnd() * 0.4, x = ix, y = iy; const pts = [[x, y]], n = 5 + Math.floor(rnd() * 6);
+    for (let i = 0; i < n; i++) { ang += (rnd() - 0.5) * 0.7; const l = 25 + rnd() * 60; x += Math.cos(ang) * l; y += Math.sin(ang) * l; pts.push([x, y]); if (rnd() < 0.3) cracks.push({ pts: [[x, y], [x + Math.cos(ang + 1.2) * 40, y + Math.sin(ang + 1.2) * 40]], w: 1 }); }
+    cracks.push({ pts, w: 2.2 });
+  }
+  // はがれた部分（画面のフィルムが破れて中が見える）
+  const torn = []; { const cx = W * 0.42, cy = H * 0.3; for (let i = 0; i < 18; i++) { const t = i / 18 * Math.PI * 2, rr = 85 + Math.sin(i * 1.3) * 22 + rnd() * 18; torn.push([cx + Math.cos(t) * rr * 1.15, cy + Math.sin(t) * rr * 0.8]); } }
+  const chips = Array.from({ length: 6 }, () => [W * 0.42 + (rnd() - 0.5) * 150, H * 0.3 + (rnd() - 0.5) * 100, 20 + rnd() * 40, 14 + rnd() * 26]);
+  // 切れたコード（3本）
+  const cords = [
+    { s: V3(a - 0.85, b - 2.55, 0.12), d: V3(1, 0.35, 0.25), L: 6.5, r: 0.2, col: 0xd8322c },
+    { s: V3(a - 1.45, b - 1.4, -0.08), d: V3(0.75, 0.9, -0.1), L: 5.2, r: 0.18, col: 0xf0c419 },
+    { s: V3(a - 2.4, b - 0.55, 0.05), d: V3(0.25, 1, 0.35), L: 4.4, r: 0.17, col: 0x2f7de1 },
+  ].map((c, i) => {
+    c.d.normalize();
+    c.mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial({ color: new THREE.Color(c.col).convertSRGBToLinear(), roughness: 0.5 }));
+    c.mesh.castShadow = true; group.add(c.mesh);
+    // 先端のほつれた銅線
+    c.strands = Array.from({ length: 6 }, (_, k) => { const m = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 1, 5), copperMat); group.add(m); return { m, sp: V3(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).multiplyScalar(0.9), len: 0.35 + rnd() * 0.35 }; });
+    c.phase = i * 1.7; c.end = new THREE.Vector3(); c.tan = new THREE.Vector3();
+    return c;
+  });
+  // 放電（太めの光る線）と光
+  const arcMat = new THREE.MeshBasicMaterial({ color: 0xbfefff, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false });
+  const arcGlowMat = new THREE.MeshBasicMaterial({ color: 0x2f7dff, transparent: true, opacity: 0.5, depthWrite: false });   // 明るい背景でも見えるよう、ふつうの重ね方
+  const arcs = Array.from({ length: 3 }, () => { const core = new THREE.Mesh(new THREE.BufferGeometry(), arcMat), glow = new THREE.Mesh(new THREE.BufferGeometry(), arcGlowMat); core.renderOrder = glow.renderOrder = 5; group.add(core, glow); return { core, glow }; });
+  const light = new THREE.PointLight(0x7cc8ff, 0, 18, 2); group.add(light);
+  const glowTex = (() => { const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d'), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32); gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.3, 'rgba(140,210,255,.8)'); gr.addColorStop(1, 'rgba(60,140,255,0)'); g.fillStyle = gr; g.fillRect(0, 0, 64, 64); return new THREE.CanvasTexture(c); })();
+  const flashes = Array.from({ length: 2 }, () => { const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: 0x6fb6ff, depthWrite: false, transparent: true })); s.renderOrder = 6; group.add(s); return s; });
+  // 火花（点の粒）
+  const NS = 90, sPos = new Float32Array(NS * 3), sVel = new Float32Array(NS * 3), sLife = new Float32Array(NS);
+  const sGeo = new THREE.BufferGeometry(); sGeo.setAttribute('position', new THREE.BufferAttribute(sPos, 3));
+  const sparks = new THREE.Points(sGeo, new THREE.PointsMaterial({ color: 0xffd27a, size: 0.16, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  sparks.frustumCulled = false; sparks.renderOrder = 6; group.add(sparks);
+  return { group, cv, tex, cracks, torn, chips, cords, arcs, light, flashes, sparks, sPos, sVel, sLife, NS, zap: 0, nextZap: 0.5, zapEnds: [], lastDraw: 0, glitch: 0, ix, iy };
+})();
+function V3(x, y, z) { return new THREE.Vector3(x, y, z); }
+
+// 画面の描画（乱れ・ひび・はがれ）
+const brokenWall = (() => {     // 乱れる前の元の絵（壁紙＋時計）
+  const c = document.createElement('canvas'); c.width = broken.cv.width; c.height = broken.cv.height;
+  return c;
+})();
+function drawBrokenScreen(now) {
+  const B = broken, c = B.cv.getContext('2d'), W = B.cv.width, H = B.cv.height;
+  // 元の絵
+  const w0 = brokenWall.getContext('2d');
+  w0.drawImage(scr, 0, 0, W, H);
+  c.fillStyle = '#000'; c.fillRect(0, 0, W, H);
+  const g = B.glitch;
+  // 横にずれた帯
+  for (let y = 0; y < H;) {
+    const hh = 6 + Math.random() * 40, shift = Math.random() < 0.25 + g * 0.5 ? (Math.random() - 0.5) * (30 + g * 140) : 0;
+    c.drawImage(brokenWall, 0, y, W, hh, shift, y, W, hh); y += hh;
+  }
+  // 色ずれ
+  c.globalCompositeOperation = 'lighter'; c.globalAlpha = 0.25 + g * 0.3;
+  c.drawImage(brokenWall, 6 + g * 14, 0); c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
+  // 走査線・ノイズのかたまり・死んだ画素の縦線
+  c.fillStyle = 'rgba(0,0,0,.18)'; for (let y = 0; y < H; y += 4) c.fillRect(0, y, W, 2);
+  for (let i = 0; i < 6 + g * 20; i++) { c.fillStyle = `hsla(${Math.random() * 360},90%,${40 + Math.random() * 50}%,${0.3 + Math.random() * 0.5})`; c.fillRect(Math.random() * W, Math.random() * H, 10 + Math.random() * 120, 3 + Math.random() * 14); }
+  c.fillStyle = 'rgba(255,0,200,.85)'; c.fillRect(W * 0.71, 0, 3, H); c.fillStyle = 'rgba(0,255,120,.7)'; c.fillRect(W * 0.18, H * 0.55, 2, H * 0.45);
+  // 欠けた角の近くは画面が死んでいる
+  const dg = c.createRadialGradient(B.ix, B.iy, 10, B.ix, B.iy, 260); dg.addColorStop(0, 'rgba(0,0,0,.95)'); dg.addColorStop(0.5, 'rgba(10,0,20,.6)'); dg.addColorStop(1, 'rgba(0,0,0,0)');
+  c.fillStyle = dg; c.fillRect(0, 0, W, H);
+  // 放電の瞬間は白や黒に瞬く
+  if (B.zap > 0 && Math.random() < 0.35) { c.fillStyle = Math.random() < 0.5 ? 'rgba(255,255,255,.55)' : 'rgba(0,0,0,.7)'; c.fillRect(0, 0, W, H); }
+  // はがれた部分: 中の基板が見える
+  c.save(); c.beginPath(); B.torn.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y)); c.closePath();
+  c.fillStyle = '#163f24'; c.fill(); c.clip();
+  c.strokeStyle = '#c9a24a'; c.lineWidth = 2; for (let i = 0; i < 12; i++) { c.beginPath(); const y = H * 0.18 + i * 14; c.moveTo(W * 0.2, y); c.lineTo(W * 0.42, y); c.lineTo(W * 0.48, y + 10); c.lineTo(W * 0.7, y + 10); c.stroke(); }
+  B.chips.forEach(([x, y, w, h]) => { c.fillStyle = '#111'; c.fillRect(x, y, w, h); c.fillStyle = '#888'; for (let k = 0; k < w; k += 5) { c.fillRect(x + k, y - 3, 2, 3); c.fillRect(x + k, y + h, 2, 3); } });
+  c.restore();
+  // はがれたフィルムのふち
+  c.strokeStyle = 'rgba(220,225,235,.9)'; c.lineWidth = 5; c.beginPath(); B.torn.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y)); c.closePath(); c.stroke();
+  // ひび
+  c.lineCap = 'round';
+  for (const k of B.cracks) {
+    c.strokeStyle = 'rgba(255,255,255,.75)'; c.lineWidth = k.w; c.beginPath(); k.pts.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y)); c.stroke();
+    c.strokeStyle = 'rgba(0,0,0,.5)'; c.lineWidth = k.w * 0.5; c.stroke();
+  }
+  B.tex.needsUpdate = true;
+}
+
+// 放電の音（PCで音を出せるときだけ）
+let zapAudio = null;
+function zapSound(strength) {
+  try {
+    zapAudio = zapAudio || new AudioContext();
+    if (zapAudio.state !== 'running') return;
+    const len = Math.floor(zapAudio.sampleRate * (0.05 + strength * 0.15)), buf = zapAudio.createBuffer(1, len, zapAudio.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (Math.random() < 0.3 ? 1 : 0.2) * (1 - i / len);
+    const src = zapAudio.createBufferSource(); src.buffer = buf;
+    const hp = zapAudio.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 1800;
+    const gn = zapAudio.createGain(); gn.gain.value = 0.25 * strength;
+    src.connect(hp).connect(gn).connect(zapAudio.destination); src.start();
+  } catch {}
+}
+function unlockZapAudio() { try { zapAudio = zapAudio || new AudioContext(); zapAudio.resume(); } catch {} }
+
+// ギザギザの光る線（a→b）。太さのあるチューブで作る
+function arcGeo(p, q, jitter, radius) {
+  const pts = [], n = 10, dir = q.clone().sub(p), len = dir.length();
+  const side = new THREE.Vector3(0, 0, 1).cross(dir).normalize(), up = dir.clone().cross(side).normalize();
+  for (let i = 0; i <= n; i++) { const t = i / n, e = Math.sin(t * Math.PI) * jitter * len; pts.push(p.clone().lerp(q, t).addScaledVector(side, (Math.random() - 0.5) * e).addScaledVector(up, (Math.random() - 0.5) * e)); }
+  return new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts, false, 'catmullrom', 0.1), 24, radius, 5, false);
+}
+
+const _g = new THREE.Vector3(), _t = new THREE.Vector3();
+function updateBroken(dt, now) {
+  const B = broken;
+  _g.set(0, -1, 0).applyQuaternion(_qi.copy(phone.quaternion).invert());     // 重力（スマホの座標）
+  // コード: 根元から外へ伸び、重さで垂れ、回すと遅れて揺れる
+  for (const c of B.cords) {
+    const pts = [];
+    for (let k = 0; k <= 8; k++) {
+      const t = k / 8, p = c.s.clone().addScaledVector(c.d, c.L * t);
+      p.addScaledVector(_g, 2.2 * t * t);                                            // 垂れ
+      p.add(_t.set(-rot.w.z * p.y, rot.w.z * p.x, rot.w.x * p.y - rot.w.y * p.x).multiplyScalar(-0.03 * t * t));   // 回すと遅れる
+      p.x += Math.sin(now / 260 + c.phase + k * 0.7) * 0.08 * t; p.z += Math.cos(now / 310 + c.phase + k) * 0.08 * t;
+      pts.push(p);
+    }
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const old = c.mesh.geometry; c.mesh.geometry = new THREE.TubeGeometry(curve, 28, c.r, 8, false); old.dispose();
+    c.end.copy(pts[8]); curve.getTangent(1, c.tan);
+    for (const s of c.strands) {
+      const d = c.tan.clone().add(s.sp).normalize(), mid = c.end.clone().addScaledVector(d, s.len / 2);
+      s.m.position.copy(mid); s.m.quaternion.setFromUnitVectors(UP0, d); s.m.scale.set(1, s.len, 1);
+    }
+  }
+  // 放電のタイミング
+  B.nextZap -= dt;
+  if (B.zap <= 0 && B.nextZap <= 0) {
+    B.zap = 0.06 + Math.random() * 0.22; B.nextZap = B.zap + 0.15 + Math.random() * 1.1;
+    const strength = Math.random();
+    B.zapEnds = [];
+    const cs = B.cords;
+    const pick = () => cs[Math.floor(Math.random() * cs.length)];
+    for (let i = 0; i < 1 + Math.floor(Math.random() * 3); i++) {
+      const c1 = pick();
+      const tip = c1.end.clone().addScaledVector(c1.tan, 0.35);
+      // 相手はほかのコードの先か、割れ口
+      let to;
+      if (Math.random() < 0.55) { const c2 = cs.find(c => c !== c1) || c1; to = c2.end.clone().addScaledVector(c2.tan, 0.35); }
+      else to = c1.s.clone().add(V3((Math.random() - 0.5) * 0.8, (Math.random() - 0.5) * 0.8, (Math.random() - 0.5) * 0.4));
+      B.zapEnds.push([tip, to]);
+      // 火花
+      for (let k = 0; k < 14; k++) {
+        const j = (B.sLife.findIndex(l => l <= 0) + B.NS) % B.NS;
+        B.sPos.set([tip.x, tip.y, tip.z], j * 3);
+        B.sVel.set([(Math.random() - 0.5) * 30 + c1.tan.x * 15, (Math.random() - 0.5) * 30 + c1.tan.y * 15, (Math.random() - 0.5) * 30], j * 3);
+        B.sLife[j] = 0.25 + Math.random() * 0.4;
+      }
+    }
+    B.glitch = 1;
+    if (conn && conn.open) { try { conn.send({ t: 'buzz', ms: Math.round(25 + strength * 70) }); } catch {} }
+    zapSound(0.4 + strength * 0.6);
+  }
+  const zapping = B.zap > 0;
+  if (zapping) B.zap -= dt;
+  B.glitch = Math.max(0, B.glitch - dt * 2.5);
+  // 放電の線は毎フレーム形を変える（ちらつき）
+  B.arcs.forEach((A, i) => {
+    const e = B.zapEnds[i], on = zapping && e && Math.random() < 0.85;
+    A.core.visible = A.glow.visible = !!on;
+    if (on) {
+      const og = A.core.geometry, og2 = A.glow.geometry;
+      A.core.geometry = arcGeo(e[0], e[1], 0.35, 0.025); A.glow.geometry = arcGeo(e[0], e[1], 0.35, 0.09);
+      og.dispose(); og2.dispose();
+    }
+  });
+  B.flashes.forEach((s, i) => { const e = B.zapEnds[i]; s.visible = zapping && !!e; if (s.visible) { s.position.copy(e[0]); s.scale.setScalar(0.8 + Math.random() * 1.2); } });
+  if (zapping && B.zapEnds[0]) { B.light.position.copy(B.zapEnds[0][0]); B.light.intensity = 1.5 + Math.random() * 3; } else B.light.intensity *= 0.6;
+  // 火花の粒
+  for (let j = 0; j < B.NS; j++) {
+    if (B.sLife[j] <= 0) { B.sPos[j * 3 + 2] = 1e5; continue; }
+    B.sLife[j] -= dt;
+    B.sVel[j * 3] += _g.x * 400 * dt; B.sVel[j * 3 + 1] += _g.y * 400 * dt; B.sVel[j * 3 + 2] += _g.z * 400 * dt;
+    B.sPos[j * 3] += B.sVel[j * 3] * dt; B.sPos[j * 3 + 1] += B.sVel[j * 3 + 1] * dt; B.sPos[j * 3 + 2] += B.sVel[j * 3 + 2] * dt;
+  }
+  B.sparks.geometry.attributes.position.needsUpdate = true;
+  // 画面（15コマ/秒、放電中は毎フレーム）
+  if (zapping || now - B.lastDraw > 66) { drawBrokenScreen(now); B.lastDraw = now; }
+}
+
 function setObject(name) {
   currentObj = name;
   phoneModel.visible = name === 'phone';
   jelly.group.visible = name === 'jelly';
   water.group.visible = name === 'water';
+  broken.group.visible = name === 'broken';
   document.querySelectorAll('#objSeg button').forEach(b => b.classList.toggle('on', b.dataset.o === name));
   store.obj = name; saveStore();
 }
-document.querySelectorAll('#objSeg button').forEach(b => b.onclick = () => setObject(b.dataset.o));
-addEventListener('keydown', e => { const m = { '1': 'phone', '2': 'jelly', '3': 'water' }[e.key]; if (m) setObject(m); });
+document.querySelectorAll('#objSeg button').forEach(b => b.onclick = () => { unlockZapAudio(); setObject(b.dataset.o); });
+addEventListener('keydown', e => { const m = { '1': 'phone', '2': 'jelly', '3': 'water', '4': 'broken' }[e.key]; if (m) { unlockZapAudio(); setObject(m); } });
 
 function updateObjects(dt, now) {
   updateRotation(dt);
   if (currentObj === 'jelly') { collectContacts(); updateJelly(dt); }
   else if (currentObj === 'water') updateWater(dt, now);
+  else if (currentObj === 'broken') updateBroken(dt, now);
 }
 
 // ───────── 両手（骨格から推測） ─────────
@@ -643,9 +876,10 @@ const THUMB_BEND = V(0.7, 0.2, -0.7).normalize();      // 親指は手のひら�
 
 // 球をいくつか包む凸包 → なめらかな肉づき
 const icoPts = (() => { const p = mergeVertices(new THREE.IcosahedronGeometry(1, 2)).attributes.position, out = []; for (let i = 0; i < p.count; i++) out.push(V(p.getX(i), p.getY(i), p.getZ(i))); return out; })();
-function hullGeo(spheres) {
+const icoPtsLo = (() => { const p = mergeVertices(new THREE.IcosahedronGeometry(1, 1)).attributes.position, out = []; for (let i = 0; i < p.count; i++) out.push(V(p.getX(i), p.getY(i), p.getZ(i))); return out; })();
+function hullGeo(spheres, pts0 = icoPts) {
   const pts = [];
-  for (const [c, r] of spheres) for (const q of icoPts) pts.push(q.clone().multiplyScalar(r).add(c));
+  for (const [c, r] of spheres) for (const q of pts0) pts.push(q.clone().multiplyScalar(r).add(c));
   let g = new ConvexGeometry(pts);
   g.deleteAttribute('normal'); if (g.attributes.uv) g.deleteAttribute('uv');
   g = mergeVertices(g, 1e-3); g.computeVertexNormals();
@@ -876,7 +1110,7 @@ function updateHands(dt, now) {
     h.thenar.geometry = hullGeo([
       [THUMB.cmc, 1.45], [tp[1], 1.08], [tp[0].clone().lerp(tp[1], 0.5).add(V(0.5, 0, -0.35)), 1.35],
       [V(-2.1, 8.2, -0.75), 0.95], [V(-1.4, 4.6, -1.0), 1.35], [V(-1.1, 0.8, -0.6), 1.4],
-    ]);
+    ], icoPtsLo);
     old.dispose();
 
     // 前腕: 手首から「手の延長」と「体のほう（手前・下）」の間へ
@@ -911,7 +1145,7 @@ function frame(now) {
 requestAnimationFrame(frame);
 startPeer();
 
-window.__dbg = { setFromPhone, center, phone, hands, onTouches, setObject, jelly, water, get conn() { return conn; } };
+window.__dbg = { setFromPhone, center, phone, hands, onTouches, setObject, jelly, water, broken, updateObjects, updateHands, render: () => renderer.render(scene, camera), get conn() { return conn; } };
 </script>
 </body>
 </html>

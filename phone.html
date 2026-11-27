@@ -95,6 +95,8 @@ function connect() {
   const c = peer.connect(PEER_PREFIX + code, { serialization: 'json' });
   const to = setTimeout(() => { if (!c.open) { try { c.close(); } catch {} connecting = false; scheduleRetry(1000); } }, 8000);
   c.on('open', () => { clearTimeout(to); connecting = false; conn = c; setStatus('on', 'PCとつながりました'); });
+  // PCから: 壊れたスマホが放電したときに震える
+  c.on('data', d => { if (d && d.t === 'buzz' && navigator.vibrate) { try { navigator.vibrate(Math.min(200, d.ms | 0)); } catch {} } });
   c.on('close', () => { if (conn === c) { conn = null; setStatus('wait', '切れました（再接続中）'); scheduleRetry(1500); } });
   c.on('error', () => {});
 }
