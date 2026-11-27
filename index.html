@@ -200,7 +200,7 @@ function resize() {
   renderer.setSize(w, h, false); camera.aspect = w / h;
   // 縦長のスマホが回っても収まる距離
   const vf = camera.fov * Math.PI / 180, hf = 2 * Math.atan(Math.tan(vf / 2) * camera.aspect);
-  const need = 19;  // 対角線＋余白
+  const need = 34;  // 両手を含めた広さ＋余白
   const d = Math.max(need / 2 / Math.tan(vf / 2), need / 2 / Math.tan(hf / 2));
   const el = 18 * Math.PI / 180;
   camera.position.set(0, Math.sin(el) * d, Math.cos(el) * d); camera.lookAt(0, 0, 0);
@@ -274,6 +274,7 @@ function startPeer() {
     c.on('data', d => {
       if (!d || typeof d !== 'object') return;
       if (d.t === 'q' && Array.isArray(d.q)) { setFromPhone(d.q); lastAngles = d.a; }
+      else if (d.t === 'touch') onTouches(d.p);
       else if (d.t === 'center') { if (hasPhoneData) center(); toast('正面を合わせました'); }
     });
     c.on('close', () => { if (conn === c) { conn = null; hasPhoneData = false; setConn('wait', 'スマホ未接続'); $('panel').hidden = false; $('hint').hidden = false; toast('スマホとの接続が切れました'); } });
@@ -293,6 +294,172 @@ $('connBadge').onclick = () => { if (!conn) $('panel').hidden = !$('panel').hidd
 let toastT = 0;
 function toast(t) { const el = $('toast'); el.textContent = t; el.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('show'), 2000); }
 
+// ───────── 両手（推測） ─────────
+// 手はスマホのふちを「つかむ」。手の座標（右手基準）: x=ふちの外向き, y=ふちに沿う向き(人差し指側), z=画面の表側。
+// 左手は y を反転した鏡像。つかむ場所はスマホの中心から見た角度 θ で表す。
+const HD = PD / 2;
+// r149 は色を線形として扱うので、肌色は sRGB から変換して指定する
+const skin = new THREE.MeshPhysicalMaterial({ color: new THREE.Color(0xe2a27e).convertSRGBToLinear(), roughness: 0.6, metalness: 0, clearcoat: 0.1, clearcoatRoughness: 0.6, sheen: 0.3, sheenColor: new THREE.Color(0xffc9a8).convertSRGBToLinear(), envMapIntensity: 0.7 });
+const cylGeo = new THREE.CylinderGeometry(1, 1, 1, 18, 1, true);
+const sphGeo = new THREE.SphereGeometry(1, 20, 14);
+const UP = new THREE.Vector3(0, 1, 0);
+
+// 2点を結ぶ丸い棒（円柱＋両端の球）
+function makeSeg(parent, r0, r1, mat = skin) {
+  const cyl = new THREE.Mesh(new THREE.CylinderGeometry(r1, r0, 1, 18, 1, true), mat);
+  const s0 = new THREE.Mesh(sphGeo, mat), s1 = new THREE.Mesh(sphGeo, mat);
+  s0.scale.setScalar(r0); s1.scale.setScalar(r1);
+  [cyl, s0, s1].forEach(m => { m.castShadow = true; parent.add(m); });
+  const dir = new THREE.Vector3();
+  return {
+    set(a, b) {
+      dir.subVectors(b, a); const len = dir.length();
+      cyl.position.copy(a).addScaledVector(dir, 0.5);
+      cyl.scale.set(1, Math.max(len, 0.001), 1);
+      cyl.quaternion.setFromUnitVectors(UP, dir.normalize());
+      s0.position.copy(a); s1.position.copy(b);
+    },
+    meshes: [cyl, s0, s1],
+  };
+}
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+
+function makeHand(isLeft) {
+  const g = new THREE.Group();
+  if (isLeft) g.scale.y = -1;
+  phone.add(g);
+  // 手のひら（ふちの外側の板）
+  const palm = new THREE.Mesh(new RoundedBoxGeometry(1.8, 7.2, 6.0, 4, 0.85), skin);
+  palm.position.set(1.45, 0.2, 0.75); palm.rotation.y = -0.18; palm.castShadow = true; g.add(palm);
+  // 親指のつけ根のふくらみ
+  const thenar = new THREE.Mesh(sphGeo, skin); thenar.scale.set(1.25, 1.6, 1.45); thenar.position.set(1.55, 1.9, 1.55); thenar.castShadow = true; g.add(thenar);
+  // 4本の指（裏側にまわって、裏面に指先が触れる）
+  const fingers = [[2.65, 1.0, 0.47], [0.9, 1.1, 0.48], [-0.8, 1.0, 0.45], [-2.35, 0.78, 0.4]];
+  for (const [y, f, r] of fingers) {
+    const K = V(0.95, y, -2.15), J1 = V(0.95 - 1.85 * f, y, -1.72), J2 = V(0.95 - 3.25 * f, y, -1.2), T = V(0.95 - 4.15 * f, y, -HD - r * 0.82);
+    makeSeg(g, r * 1.1, r).set(K, J1); makeSeg(g, r, r * 0.95).set(J1, J2); makeSeg(g, r * 0.95, r * 0.85).set(J2, T);
+  }
+  // 親指（表側。先は画面の上）
+  const thumbA = makeSeg(g, 0.68, 0.58), thumbB = makeSeg(g, 0.58, 0.5);
+  const thumbBase = V(1.9, 2.35, 1.45);
+  // 手首と前腕（前腕は世界の座標に置く）
+  const wristLocal = V(2.35, 0.1, 3.7);
+  const arm = new THREE.Group(); scene.add(arm);
+  const armMats = [1, 0.75, 0.4, 0.12].map(o => { const m = skin.clone(); m.transparent = o < 1; m.opacity = o; m.depthWrite = o > 0.5; return m; });
+  const armSegs = armMats.map((m, i) => makeSeg(arm, 1.75 + i * 0.12, 1.75 + (i + 1) * 0.12, m));
+  const wristBall = new THREE.Mesh(sphGeo, skin); wristBall.scale.set(1.75, 1.75, 1.75); g.add(wristBall); wristBall.position.copy(wristLocal);
+  return {
+    isLeft, g, arm, armSegs, thumbA, thumbB, thumbBase, wristLocal,
+    theta: isLeft ? Math.PI : 0, lift: 0, liftTarget: 0, moving: false,
+    touchId: null, touchLocal: null,
+  };
+}
+const hands = [makeHand(true), makeHand(false)];   // [左手, 右手]
+
+// ふちの形（角の丸い長方形を超楕円で近似）。θ → ふちの点と外向きの法線
+const EA = PW / 2, EB = PH / 2, EP = 7;
+function edgeAt(theta, outP, outN) {
+  const c = Math.cos(theta), s = Math.sin(theta);
+  const r = Math.pow(Math.pow(Math.abs(c) / EA, EP) + Math.pow(Math.abs(s) / EB, EP), -1 / EP);
+  const x = c * r, y = s * r;
+  outP.set(x, y, 0);
+  outN.set(Math.sign(x) * Math.pow(Math.abs(x) / EA, EP - 1) / EA, Math.sign(y) * Math.pow(Math.abs(y) / EB, EP - 1) / EB, 0).normalize();
+}
+const angDiff = (a, b) => { let d = b - a; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return d; };
+
+// 手のいたい場所: 世界で見て左手は左やや下、右手は右やや下。それをスマホの面に写した角度。
+const qInvPhone = new THREE.Quaternion(), tmpV = new THREE.Vector3();
+function idealTheta(isLeft, fallback) {
+  qInvPhone.copy(phone.quaternion).invert();
+  tmpV.set(isLeft ? -1 : 1, -0.35, 0).applyQuaternion(qInvPhone);
+  if (Math.hypot(tmpV.x, tmpV.y) < 0.25) return fallback;   // 面がほぼ真横を向いている
+  return Math.atan2(tmpV.y, tmpV.x);
+}
+
+// タッチ（スマホの画面上の位置、0〜1）
+let touches = [], lastTouchAt = -1e9;
+function onTouches(list) {
+  touches = (list || []).map(([id, u, v]) => ({ id, x: (u - 0.5) * SW, y: (0.5 - v) * SH }));
+  if (touches.length) lastTouchAt = performance.now();
+  // 指IDを手に割り当てる（近いほうの手）
+  const ids = new Set(touches.map(t => t.id));
+  hands.forEach(h => { if (h.touchId != null && !ids.has(h.touchId)) { h.touchId = null; } });
+  for (const t of touches) {
+    if (hands.some(h => h.touchId === t.id)) continue;
+    const free = hands.filter(h => h.touchId == null);
+    if (!free.length) break;
+    const ta = Math.atan2(t.y, t.x);
+    free.sort((a, b) => Math.abs(angDiff(a.theta, ta)) - Math.abs(angDiff(b.theta, ta)));
+    free[0].touchId = t.id;
+  }
+  hands.forEach(h => { const t = touches.find(t => t.id === h.touchId); h.touchLocal = t ? V(t.x, t.y, 0) : null; });
+}
+
+const P = new THREE.Vector3(), N = new THREE.Vector3(), T3 = new THREE.Vector3(), Zp = new THREE.Vector3(0, 0, 1), basis = new THREE.Matrix4();
+const thumbTip = new THREE.Vector3(), thumbMid = new THREE.Vector3(), wristW = new THREE.Vector3(), armDir = new THREE.Vector3(), aEnd = new THREE.Vector3(), aStart = new THREE.Vector3();
+let lastRegrip = 0;
+const REGRIP = 50 * Math.PI / 180;
+
+let handsInit = false;
+function updateHands(dt, now) {
+  const touchMode = now - lastTouchAt < 4000;
+  if (!handsInit) { hands.forEach(h => h.theta = idealTheta(h.isLeft, h.theta)); handsInit = true; }
+  for (const h of hands) {
+    const other = hands[h.isLeft ? 1 : 0];
+    const ideal = idealTheta(h.isLeft, h.theta);
+    let target = h.theta;
+    if (touchMode) {
+      // 画面に親指がある手はそこをつかむ。ない手は浮かせて、いたい場所へ寄る
+      if (h.touchLocal) { target = Math.atan2(h.touchLocal.y, h.touchLocal.x); h.liftTarget = 0; }
+      else { target = ideal; h.liftTarget = 1; }
+      h.moving = false;
+    } else {
+      // つかんだまま（スマホと一緒に回る）。いたい場所から離れすぎたら、片手ずつ持ちかえる
+      if (!h.moving && !other.moving && Math.abs(angDiff(h.theta, ideal)) > REGRIP && now - lastRegrip > 150) { h.moving = true; }
+      if (h.moving) {
+        target = ideal; h.liftTarget = 1;
+        if (Math.abs(angDiff(h.theta, ideal)) < 0.1) { h.moving = false; lastRegrip = now; }
+      } else h.liftTarget = 0;
+    }
+    // 角度は持ち上がっているほど速く動く（つかんでいる間は親指の位置に追従）
+    const rate = touchMode && h.touchLocal ? 18 : 3 + 9 * h.lift;
+    h.theta += angDiff(h.theta, target) * (1 - Math.exp(-dt * rate));
+    h.lift += (h.liftTarget - h.lift) * (1 - Math.exp(-dt * 9));
+
+    // 手の置き場所と向き
+    edgeAt(h.theta, P, N);
+    T3.crossVectors(Zp, N);
+    basis.makeBasis(N, T3, Zp);
+    h.g.quaternion.setFromRotationMatrix(basis);
+    const L = h.lift;
+    // 持ちかえ中は、ふちから外へ離れて少し手前へ（指が画面の表へ回り込まないように）
+    h.g.position.copy(P).addScaledVector(N, L * 3.4).addScaledVector(Zp, L * 0.7);
+    const ySign = h.isLeft ? -1 : 1;
+
+    // 親指の先: タッチがあればその位置、なければ画面のふちの少し内側
+    if (touchMode && h.touchLocal && h.lift < 0.5) {
+      T3.subVectors(h.touchLocal, P);
+      const dn = T3.dot(N), dtg = T3.dot(new THREE.Vector3().crossVectors(Zp, N)) * ySign;
+      thumbTip.set(Math.max(-3.6, Math.min(-0.4, dn)), Math.max(-1.2, Math.min(3.6, dtg)), HD + 0.5);
+    } else {
+      thumbTip.set(-1.35 + L * 1.3, 1.5, HD + 0.5 + L * 0.6);
+    }
+    thumbMid.addVectors(h.thumbBase, thumbTip).multiplyScalar(0.5).add(T3.set(0.25, 0.15, 0.85));
+    h.thumbA.set(h.thumbBase, thumbMid); h.thumbB.set(thumbMid, thumbTip);
+
+    // 前腕: 手首から「体のほう（手前・下）」へ。手の向きと世界の向きの間をとる
+    phone.updateMatrixWorld(); h.g.updateMatrixWorld();
+    wristW.copy(h.wristLocal).applyMatrix4(h.g.matrixWorld);
+    aStart.set(2.35 + 1, 0.1, 3.7 + 3).applyMatrix4(h.g.matrixWorld).sub(wristW).normalize();   // 手の延長方向
+    armDir.set(h.isLeft ? -0.35 : 0.35, -0.75, 0.6).normalize().multiplyScalar(0.6).addScaledVector(aStart, 0.4).normalize();
+    for (let i = 0; i < h.armSegs.length; i++) {
+      aStart.copy(wristW).addScaledVector(armDir, i * 3);
+      aEnd.copy(wristW).addScaledVector(armDir, (i + 1) * 3);
+      h.armSegs[i].set(aStart, aEnd);
+    }
+  }
+}
+
 // ───────── ループ ─────────
 let last = performance.now();
 function frame(now) {
@@ -301,13 +468,14 @@ function frame(now) {
   if (hasPhoneData) qTarget.copy(qYaw).multiply(qRaw);
   else qTarget.copy(qDrag);
   phone.quaternion.slerp(qTarget, 1 - Math.exp(-dt * 25));   // わずかになめらかに
+  updateHands(dt, now);
   if (lastAngles) $('angles').textContent = `α ${lastAngles[0]}°　β ${lastAngles[1]}°　γ ${lastAngles[2]}°`;
   renderer.render(scene, camera);
 }
 requestAnimationFrame(frame);
 startPeer();
 
-window.__dbg = { setFromPhone, center, phone, get conn() { return conn; } };
+window.__dbg = { setFromPhone, center, phone, hands, onTouches, get conn() { return conn; } };
 </script>
 </body>
 </html>

@@ -28,6 +28,9 @@
   .help { font-size: 14px; line-height: 1.7; opacity: .9; margin-top: 18px; }
   button { font: inherit; font-size: 19px; font-weight: 700; border: 0; border-radius: 16px; padding: 17px; width: 100%; max-width: 420px; color: #2d2a32; background: #fff; box-shadow: 0 4px 0 rgba(0,0,0,.2); }
   button:active { transform: translateY(2px); box-shadow: 0 2px 0 rgba(0,0,0,.2); }
+  button.small { width: auto; font-size: 15px; padding: 10px 22px; margin-top: 12px; border-radius: 999px; }
+  html, body { touch-action: none; }
+  .cover { touch-action: auto; }
   .cover { position: fixed; inset: 0; background: #2d2a32; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 16px; padding: 24px; text-align: center; z-index: 5; }
   .cover h1 { margin: 0; font-size: 26px; }
   .cover p { margin: 0; opacity: .85; line-height: 1.7; }
@@ -53,13 +56,14 @@
   <span>スマホの分身</span>
   <span class="status"><span class="dot" id="dot"></span><span id="statusText">接続中…</span></span>
 </header>
+<button id="centerBtn" class="small">正面合わせ</button>
 <div class="mid">
   <div class="up">▲ 上</div>
   <div class="vals" id="vals">α –　β –　γ –</div>
   <div class="warn" id="warn" hidden>向きのセンサーの値が届いていません</div>
-  <div class="help">ずれてきたら、画面を自分に向けて縦に持ち<br>（裏をPCに向けて）下のボタンを押します</div>
+  <div class="help">両手で持って、親指を画面に置いてOK<br>（触れている場所がPCの手の親指になります）<br><br>ずれてきたら、画面を自分に向けて縦に持ち<br>（裏をPCに向けて）上のボタンを押します</div>
 </div>
-<button id="centerBtn">正面合わせ</button>
+<div></div>
 
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
@@ -126,7 +130,21 @@ function loop(now) {
   }
 }
 
-$('centerBtn').onclick = () => { send({ t: 'center' }); if (navigator.vibrate) navigator.vibrate(25); };
+// ───────── タッチ（親指の位置。画面の幅・高さに対する 0〜1） ─────────
+let lastTouchSend = 0, touchTimer = 0;
+function sendTouches(e, force) {
+  const now = performance.now();
+  const list = [...e.touches].map(t => [t.identifier, +(t.clientX / innerWidth).toFixed(3), +(t.clientY / innerHeight).toFixed(3)]);
+  clearTimeout(touchTimer);
+  if (force || now - lastTouchSend > 33) { send({ t: 'touch', p: list }); lastTouchSend = now; }
+  else touchTimer = setTimeout(() => { send({ t: 'touch', p: list }); lastTouchSend = performance.now(); }, 33);
+}
+document.addEventListener('touchstart', e => sendTouches(e, true), { passive: true });
+document.addEventListener('touchmove', e => { sendTouches(e, false); if (e.cancelable && !e.target.closest('.cover')) e.preventDefault(); }, { passive: false });
+document.addEventListener('touchend', e => sendTouches(e, true), { passive: true });
+document.addEventListener('touchcancel', e => sendTouches(e, true), { passive: true });
+
+$('centerBtn').onclick =() => { send({ t: 'center' }); if (navigator.vibrate) navigator.vibrate(25); };
 
 let wakeLock = null;
 async function keepAwake() { try { if ('wakeLock' in navigator && document.visibilityState === 'visible') wakeLock = await navigator.wakeLock.request('screen'); } catch {} }
