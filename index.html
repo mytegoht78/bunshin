@@ -31,6 +31,9 @@
   .bottom { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: center; }
   .chip { background: var(--soft); border-radius: 999px; padding: 6px 14px; font-size: 13px; box-shadow: 0 2px 8px rgba(40,30,70,.12); white-space: nowrap; }
   button.chip { border: 0; font: inherit; font-size: 13px; font-weight: 700; color: var(--ink); cursor: pointer; }
+  .seg { display: inline-flex; background: var(--soft); border-radius: 999px; padding: 3px; box-shadow: 0 2px 8px rgba(40,30,70,.12); }
+  .seg button { border: 0; background: transparent; font: inherit; font-size: 13px; font-weight: 700; color: var(--ink); padding: 5px 12px; border-radius: 999px; cursor: pointer; }
+  .seg button.on { background: var(--ink); color: #fff; }
   .toast { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 9px 18px; border-radius: 999px; font-weight: 700; opacity: 0; transition: opacity .3s; pointer-events: none; }
   .toast.show { opacity: 1; }
   @media (max-width: 700px) { .panel { left: 50%; top: auto; bottom: 60px; transform: translateX(-50%); } }
@@ -48,6 +51,7 @@
   <p id="codeLine">接続の準備中…</p>
 </div>
 <div class="bottom">
+  <span class="seg" id="objSeg"><button data-o="phone">スマホ</button><button data-o="jelly">ゼリー板</button><button data-o="water">水のケース</button></span>
   <button class="chip" id="centerBtn">正面合わせ（F）</button>
   <span class="chip" id="angles">α – β – γ –</span>
   <span class="chip" id="hint">スマホがないときはドラッグで回せます</span>
@@ -296,6 +300,305 @@ $('connBadge').onclick = () => { if (!conn) $('panel').hidden = !$('panel').hidd
 let toastT = 0;
 function toast(t) { const el = $('toast'); el.textContent = t; el.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('show'), 2000); }
 
+// ───────── 持っている物（スマホ／ゼリー板／水のケース） ─────────
+// どれもスマホと同じ大きさ。phone グループの中で表示を切りかえる（手はそのまま）。
+const phoneModel = new THREE.Group();
+[...phone.children].forEach(c => phoneModel.add(c));
+phone.add(phoneModel);
+
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const sphGeo0 = new THREE.SphereGeometry(1, 16, 12);
+let currentObj = 'phone';
+const JELLY_PRESS = 0.38, JELLY_REST = 0.13;        // 押したとき／添えているときに沈む深さ(cm)
+function sinkDepth(pressed) { return currentObj === 'jelly' ? (pressed ? JELLY_PRESS : JELLY_REST) : 0; }
+
+// スマホの回転の速さ・変化（スマホの座標）。ゼリーの揺れと水の揺れに使う
+const rot = { prev: new THREE.Quaternion(), w: new THREE.Vector3(), a: new THREE.Vector3(), first: true };
+const _dq = new THREE.Quaternion(), _w = new THREE.Vector3(), _qi = new THREE.Quaternion();
+function updateRotation(dt) {
+  if (rot.first) { rot.prev.copy(phone.quaternion); rot.first = false; return; }
+  _dq.copy(phone.quaternion).multiply(_qi.copy(rot.prev).invert());
+  if (_dq.w < 0) { _dq.x *= -1; _dq.y *= -1; _dq.z *= -1; _dq.w *= -1; }
+  const ang = 2 * Math.acos(clamp(_dq.w, -1, 1)), s = Math.sqrt(1 - _dq.w * _dq.w);
+  _w.set(0, 0, 0);
+  if (s > 1e-5 && dt > 0) _w.set(_dq.x / s, _dq.y / s, _dq.z / s).multiplyScalar(ang / dt);
+  _w.applyQuaternion(_qi.copy(phone.quaternion).invert());          // スマホの座標へ
+  const k = 1 - Math.exp(-dt * 20);
+  const before = rot.w.clone();
+  rot.w.lerp(_w, k);
+  rot.a.lerp(before.sub(rot.w).multiplyScalar(-1 / Math.max(dt, 1e-3)), 1 - Math.exp(-dt * 12));
+  rot.prev.copy(phone.quaternion);
+}
+
+// 手の接触点（スマホの座標）: 親指の先・指先。表(z>0)か裏か、押しているか
+const contacts = [];
+const _m = new THREE.Matrix4(), _p = new THREE.Vector3();
+function collectContacts() {
+  contacts.length = 0;
+  phone.updateMatrixWorld(true);
+  for (const h of hands) {
+    if (h.lift > 0.6) continue;
+    _m.copy(h.g.matrix);            // 手 → スマホの座標
+    const pressedThumb = !h.flipped && h.ids.length > 0;
+    _p.copy(h.thumb.pts[3]).applyMatrix4(_m);
+    contacts.push({ x: _p.x, y: _p.y, front: _p.z > 0, depth: (pressedThumb ? JELLY_PRESS : JELLY_REST) * (1 - h.lift), r: 0.95 });
+    h.fingers.forEach((F, i) => {
+      _p.copy(F.pts[3]).applyMatrix4(_m);
+      const pressed = h.flipped && i < h.ids.length;
+      contacts.push({ x: _p.x, y: _p.y, front: _p.z > 0, depth: (pressed ? JELLY_PRESS : JELLY_REST) * (1 - h.lift) * 0.85, r: 0.8 });
+    });
+  }
+}
+
+// ── ゼリー板 ──
+// 細かく分けた箱の角を丸めて、頂点を毎フレーム動かす（全体のたわみ＋指のへこみ）
+function softBox(w, h, d, r, sx, sy, sz) {
+  let g = new THREE.BoxGeometry(w, h, d, sx, sy, sz);
+  const p = g.attributes.position, ix = w / 2 - r, iy = h / 2 - r, iz = d / 2 - r, v = new THREE.Vector3(), c = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i);
+    c.set(clamp(v.x, -ix, ix), clamp(v.y, -iy, iy), clamp(v.z, -iz, iz));
+    v.sub(c); if (v.lengthSq() > 1e-10) v.setLength(r);
+    p.setXYZ(i, c.x + v.x, c.y + v.y, c.z + v.z);
+  }
+  g.deleteAttribute('normal'); g.deleteAttribute('uv');
+  g = mergeVertices(g, 1e-4); g.computeVertexNormals();
+  return g;
+}
+const jelly = (() => {
+  const geo = softBox(PW, PH, PD, 0.4, 22, 46, 4);
+  const base = geo.attributes.position.array.slice();
+  const mat = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(0x22b45a).convertSRGBToLinear(), emissive: new THREE.Color(0x0b5a2a).convertSRGBToLinear(),
+    roughness: 0.12, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.04, sheen: 0.15, sheenColor: new THREE.Color(0xd8ffe6),
+    transparent: true, opacity: 0.82, envMapIntensity: 0.55,
+  });
+  const mesh = new THREE.Mesh(geo, mat); mesh.castShadow = true; mesh.renderOrder = 2;
+  const group = new THREE.Group(); group.add(mesh); group.visible = false; phone.add(group);
+  // 中の小さな泡
+  const bubbleMat = new THREE.MeshPhysicalMaterial({ color: 0xffffff, transparent: true, opacity: 0.55, roughness: 0, clearcoat: 1 });
+  const bubbles = Array.from({ length: 22 }, () => {
+    const m = new THREE.Mesh(sphGeo0, bubbleMat), r = 0.04 + Math.random() * 0.09;
+    m.scale.setScalar(r); m.renderOrder = 1; group.add(m);
+    return { m, x: (Math.random() - 0.5) * (PW - 1.2), y: (Math.random() - 0.5) * (PH - 1.2), z: (Math.random() - 0.5) * (PD - 0.4) };
+  });
+  // たわみの格子（z方向の変位）
+  const NX = 12, NY = 24, w = new Float32Array(NX * NY), v = new Float32Array(NX * NY);
+  const dx = PW / (NX - 1), dy = PH / (NY - 1);
+  return { group, mesh, geo, base, bubbles, NX, NY, w, v, dx, dy };
+})();
+function jellyBend(x, y) {          // 格子から双一次補間
+  const { NX, NY, w, dx, dy } = jelly;
+  const fx = clamp((x + PW / 2) / dx, 0, NX - 1.001), fy = clamp((y + PH / 2) / dy, 0, NY - 1.001);
+  const i = Math.floor(fx), j = Math.floor(fy), u = fx - i, t = fy - j;
+  const a = w[j * NX + i], b = w[j * NX + i + 1], c = w[(j + 1) * NX + i], d = w[(j + 1) * NX + i + 1];
+  return (a * (1 - u) + b * u) * (1 - t) + (c * (1 - u) + d * u) * t;
+}
+let prevPressIds = new Set();
+function updateJelly(dt) {
+  const J = jelly, { NX, NY, w, v, dx, dy } = J;
+  // 手で持っているところは動きにくい（重み 0〜1）
+  const hold = (x, y) => { let m = 1; for (const c of contacts) { const d2 = (x - c.x) ** 2 + (y - c.y) ** 2; m = Math.min(m, 1 - Math.exp(-d2 / 6)); } return m; };
+  // 押し始めた瞬間に、波を起こす
+  const pressIds = new Set(touches.map(t => t.id));
+  for (const t of touches) if (!prevPressIds.has(t.id)) {
+    for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++) {
+      const x = -PW / 2 + i * dx, y = -PH / 2 + j * dy, d2 = (x - t.x) ** 2 + (y - t.y) ** 2;
+      v[j * NX + i] -= 8 * Math.exp(-d2 / 3);
+    }
+  }
+  prevPressIds = pressIds;
+  // 小刻みに計算（ばね＋張力＋減衰＋回転の慣性）
+  const steps = 4, h = Math.min(dt, 0.05) / steps;
+  const K = 300, T = 900, C = 4.5, INERT = 0.9;
+  const ax = clamp(rot.a.x, -80, 80), ay = clamp(rot.a.y, -80, 80);   // 急すぎる変化は頭打ち
+  for (let s = 0; s < steps; s++) {
+    for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++) {
+      const k = j * NX + i, x = -PW / 2 + i * dx, y = -PH / 2 + j * dy;
+      const l = w[j * NX + Math.max(i - 1, 0)] + w[j * NX + Math.min(i + 1, NX - 1)] + w[Math.max(j - 1, 0) * NX + i] + w[Math.min(j + 1, NY - 1) * NX + i] - 4 * w[k];
+      const lap = l / (dx * dy);
+      const inertia = -(ax * y - ay * x) * INERT;       // 回転が変わると、遅れてたわむ
+      // 手で持っているところ（m が小さい）は、強いばねで 0 に引き戻す
+      const m = hold(x, y);
+      const acc = (-K * w[k] + T * lap * 0.01 - C * v[k] + inertia) * m + (1 - m) * (-2500 * w[k] - 90 * v[k]);
+      v[k] += acc * h;
+    }
+    for (let k = 0; k < NX * NY; k++) w[k] = clamp(w[k] + v[k] * h, -0.9, 0.9);
+  }
+  // 頂点を動かす
+  const p = J.geo.attributes.position, arr = p.array, base = J.base;
+  for (let i = 0; i < p.count; i++) {
+    const x = base[i * 3], y = base[i * 3 + 1], z = base[i * 3 + 2];
+    const fw = clamp((z + HD) / (2 * HD), 0, 1);              // 1＝表、0＝裏
+    let dent = 0;
+    for (const c of contacts) {
+      const d2 = (x - c.x) ** 2 + (y - c.y) ** 2, s2 = c.r * c.r;
+      const shape = Math.exp(-d2 / s2) - 0.28 * Math.exp(-d2 / (s2 * 3.2));   // へこみ＋まわりの盛り上がり
+      dent += c.depth * shape * (c.front ? fw : 1 - fw) * (c.front ? -1 : 1);
+    }
+    arr[i * 3 + 2] = z + jellyBend(x, y) + dent;
+  }
+  p.needsUpdate = true;
+  J.geo.computeVertexNormals();
+  for (const b of J.bubbles) b.m.position.set(b.x, b.y, b.z + jellyBend(b.x, b.y));
+}
+
+// ── 水の入った透明ケース ──
+const WALL = 0.1, IW = PW - 0.3, IH = PH - 0.3, ID = PD - 2 * WALL - 0.04, FILL = 0.5;
+const water = (() => {
+  const group = new THREE.Group(); group.visible = false; phone.add(group);
+  const caseMat = new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.04, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.02, transparent: true, opacity: 0.07, envMapIntensity: 1.4, depthWrite: false });
+  const box = new THREE.Mesh(new RoundedBoxGeometry(PW, PH, PD, 5, 0.42), caseMat); box.renderOrder = 3; group.add(box);
+  // ケースのふち（白っぽい縁で、透明な板だと分かるように）
+  const rimMat = new THREE.MeshPhysicalMaterial({ color: 0xf4f7ff, roughness: 0.2, transparent: true, opacity: 0.55, clearcoat: 1 });
+  const rimShape = new THREE.Shape(); { const x = -PW / 2, y = -PH / 2, r = 0.9; rimShape.moveTo(x + r, y); rimShape.lineTo(x + PW - r, y); rimShape.quadraticCurveTo(x + PW, y, x + PW, y + r); rimShape.lineTo(x + PW, y + PH - r); rimShape.quadraticCurveTo(x + PW, y + PH, x + PW - r, y + PH); rimShape.lineTo(x + r, y + PH); rimShape.quadraticCurveTo(x, y + PH, x, y + PH - r); rimShape.lineTo(x, y + r); rimShape.quadraticCurveTo(x, y, x + r, y); }
+  const hole = new THREE.Path(); { const x = -IW / 2, y = -IH / 2, r = 0.75; hole.moveTo(x + r, y); hole.lineTo(x + IW - r, y); hole.quadraticCurveTo(x + IW, y, x + IW, y + r); hole.lineTo(x + IW, y + IH - r); hole.quadraticCurveTo(x + IW, y + IH, x + IW - r, y + IH); hole.lineTo(x + r, y + IH); hole.quadraticCurveTo(x, y + IH, x, y + IH - r); hole.lineTo(x, y + r); hole.quadraticCurveTo(x, y, x + r, y); }
+  rimShape.holes.push(hole);
+  const rim = new THREE.Mesh(new THREE.ExtrudeGeometry(rimShape, { depth: PD - 0.02, bevelEnabled: false, curveSegments: 10 }), rimMat);
+  rim.position.z = -(PD - 0.02) / 2; rim.renderOrder = 3; group.add(rim);
+  // 水
+  const waterMat = new THREE.MeshPhysicalMaterial({ color: new THREE.Color(0x1478e6).convertSRGBToLinear(), emissive: new THREE.Color(0x06306a).convertSRGBToLinear(), roughness: 0.05, clearcoat: 1, transparent: true, opacity: 0.85, envMapIntensity: 0.8, side: THREE.DoubleSide });
+  const pool = new THREE.Mesh(new THREE.BufferGeometry(), waterMat); pool.renderOrder = 1; group.add(pool);
+  const filmMat = waterMat.clone();
+  const film = new THREE.Mesh(roundedPlateGeo(IW, IH, 0.75), filmMat); film.renderOrder = 1; group.add(film);
+  // 水面の白い線（表と裏）
+  const lineMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 });
+  const lines = [1, -1].map(sd => { const l = new THREE.Line(new THREE.BufferGeometry(), lineMat); l.position.z = sd * (ID / 2 + 0.005); l.renderOrder = 2; group.add(l); return l; });
+  // 浮き玉と泡
+  const ball = new THREE.Mesh(sphGeo0, new THREE.MeshPhysicalMaterial({ color: new THREE.Color(0xff7a59).convertSRGBToLinear(), roughness: 0.3, clearcoat: 1 }));
+  ball.scale.setScalar(0.26); group.add(ball);
+  const bubMat = new THREE.MeshPhysicalMaterial({ color: 0xffffff, transparent: true, opacity: 0.6, roughness: 0, clearcoat: 1 });
+  const bubbles = Array.from({ length: 14 }, () => { const m = new THREE.Mesh(sphGeo0, bubMat); m.scale.setScalar(0.04 + Math.random() * 0.06); m.renderOrder = 2; group.add(m); return { m, s: 0, d: 99, z: 0, sp: 1 + Math.random() * 2 }; });
+  // 揺れの状態: 水面の向き φ（上向きの法線の角度）とその速さ、水面の波
+  const NW = 48, WR = Math.hypot(IW, IH) / 2;
+  return { group, pool, film, ball, bubbles, lines, phi: Math.PI / 2, phiV: 0, NW, WR, hgt: new Float32Array(NW), vel: new Float32Array(NW), ballS: 0, ballV: 0 };
+})();
+function roundedPlateGeo(w, h, r) {
+  const s = new THREE.Shape(), x = -w / 2, y = -h / 2;
+  s.moveTo(x + r, y); s.lineTo(x + w - r, y); s.quadraticCurveTo(x + w, y, x + w, y + r); s.lineTo(x + w, y + h - r); s.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  s.lineTo(x + r, y + h); s.quadraticCurveTo(x, y + h, x, y + h - r); s.lineTo(x, y + r); s.quadraticCurveTo(x, y, x + r, y);
+  return new THREE.ExtrudeGeometry(s, { depth: 1, bevelEnabled: false, curveSegments: 10 });
+}
+// 内側の輪郭（角丸の長方形、反時計回り）
+const outline = (() => {
+  const pts = [], a = IW / 2, b = IH / 2, r = 0.75, n = 8;
+  const corner = (cx, cy, a0) => { for (let k = 0; k <= n; k++) { const t = a0 + k / n * Math.PI / 2; pts.push([cx + Math.cos(t) * r, cy + Math.sin(t) * r]); } };
+  corner(a - r, -b + r, -Math.PI / 2); corner(a - r, b - r, 0); corner(-a + r, b - r, Math.PI / 2); corner(-a + r, -b + r, Math.PI);
+  return pts;
+})();
+const polyArea = pts => { let s = 0; for (let i = 0; i < pts.length; i++) { const [x1, y1] = pts[i], [x2, y2] = pts[(i + 1) % pts.length]; s += x1 * y2 - x2 * y1; } return Math.abs(s) / 2; };
+const OUT_AREA = polyArea(outline);
+// 半平面 {p・n ≦ c} で切った面積
+function clippedArea(nx, ny, c) {
+  const out = [];
+  for (let i = 0; i < outline.length; i++) {
+    const P1 = outline[i], P2 = outline[(i + 1) % outline.length];
+    const d1 = P1[0] * nx + P1[1] * ny - c, d2 = P2[0] * nx + P2[1] * ny - c;
+    if (d1 <= 0) out.push(P1);
+    if ((d1 < 0) !== (d2 < 0)) { const t = d1 / (d1 - d2); out.push([P1[0] + (P2[0] - P1[0]) * t, P1[1] + (P2[1] - P1[1]) * t]); }
+  }
+  return out.length > 2 ? polyArea(out) : 0;
+}
+const gLocal = new THREE.Vector3();
+function updateWater(dt, now) {
+  const W = water;
+  // 重力（スマホの座標）。面に沿う成分で水が片寄る
+  gLocal.set(0, -1, 0).applyQuaternion(_qi.copy(phone.quaternion).invert());
+  const gp = Math.hypot(gLocal.x, gLocal.y);
+  const target = gp > 0.05 ? Math.atan2(-gLocal.y, -gLocal.x) : W.phi;
+  // 水面の向きは、ばねのように遅れて追いかける（ゆれ戻り）
+  const KS = 55 * clamp(gp, 0.15, 1), CS = 3.2;
+  const phiAcc = KS * angDiff(W.phi, target) - CS * W.phiV;
+  W.phiV += phiAcc * dt; W.phi += W.phiV * dt;
+  const nx = Math.cos(W.phi), ny = Math.sin(W.phi), tx = -ny, ty = nx;
+  // 水の量が一定になる水位 c を二分探索
+  let lo = -W.WR, hi = W.WR;
+  for (let i = 0; i < 22; i++) { const m = (lo + hi) / 2; if (clippedArea(nx, ny, m) < OUT_AREA * FILL) lo = m; else hi = m; }
+  const c = (lo + hi) / 2;
+  // 水面の波（1次元）。向きが急に変わる・押すと波が立つ
+  const { NW, WR, hgt, vel } = W, ds = 2 * WR / (NW - 1);
+  for (let i = 0; i < NW; i++) { const s = -WR + i * ds; vel[i] += -phiAcc * s * 0.0009; }
+  for (const t of touches) if (!prevWaterIds.has(t.id)) {
+    const dd = t.x * nx + t.y * ny - c;
+    if (Math.abs(dd) < 1.6) { const s0 = t.x * tx + t.y * ty; for (let i = 0; i < NW; i++) { const s = -WR + i * ds; vel[i] -= 2.2 * Math.exp(-((s - s0) ** 2) / 0.8); } }
+  }
+  prevWaterIds = new Set(touches.map(t => t.id));
+  const steps = 3, h = Math.min(dt, 0.05) / steps;
+  for (let st = 0; st < steps; st++) {
+    for (let i = 0; i < NW; i++) {
+      const l = hgt[Math.max(i - 1, 0)] + hgt[Math.min(i + 1, NW - 1)] - 2 * hgt[i];
+      vel[i] += (60 * l / (ds * ds) * 0.02 - 2.2 * vel[i] - 6 * hgt[i]) * h;
+    }
+    for (let i = 0; i < NW; i++) hgt[i] = clamp(hgt[i] + vel[i] * h, -0.8, 0.8);
+  }
+  const waveAt = s => { const f = clamp((s + WR) / ds, 0, NW - 1.001), i = Math.floor(f), u = f - i; return hgt[i] * (1 - u) + hgt[i + 1] * u; };
+  // 水の形 = 輪郭のうち水面より下の部分 ＋ 波打つ水面
+  const below = outline.map(([x, y]) => x * nx + y * ny <= c + waveAt(x * tx + y * ty));
+  const shapePts = [];
+  if (below.every(b => b)) outline.forEach(p => shapePts.push(p));
+  else if (below.some(b => b)) {
+    let start = below.findIndex((b, i) => b && !below[(i - 1 + below.length) % below.length]);
+    const arc = []; let i = start;
+    while (below[i]) { arc.push(outline[i]); i = (i + 1) % outline.length; if (i === start) break; }
+    const sEnd = arc[arc.length - 1][0] * tx + arc[arc.length - 1][1] * ty, sStart = arc[0][0] * tx + arc[0][1] * ty;
+    arc.forEach(p => shapePts.push(p));
+    const n = 28;
+    for (let k = 1; k < n; k++) { const s = sEnd + (sStart - sEnd) * k / n, hh = c + waveAt(s); shapePts.push([s * tx + hh * nx, s * ty + hh * ny]); }
+  }
+  // 平らに置いたとき（面に沿う重力が小さい）は、水が薄く全体に広がる
+  const k = clamp((gp - 0.12) / 0.3, 0, 1);
+  const old = W.pool.geometry;
+  if (shapePts.length > 2) {
+    const sh = new THREE.Shape(); sh.moveTo(shapePts[0][0], shapePts[0][1]); for (let i = 1; i < shapePts.length; i++) sh.lineTo(shapePts[i][0], shapePts[i][1]);
+    W.pool.geometry = new THREE.ExtrudeGeometry(sh, { depth: ID, bevelEnabled: false, curveSegments: 4 });
+    W.pool.position.z = -ID / 2;
+  } else W.pool.geometry = new THREE.BufferGeometry();
+  old.dispose();
+  W.pool.material.opacity = 0.85 * k;
+  const surf = []; for (let i = 0; i <= 40; i++) { const s = -W.WR + i * W.WR / 20, hh = c + waveAt(s), x = s * tx + hh * nx, y = s * ty + hh * ny; if (Math.abs(x) < IW / 2 - 0.05 && Math.abs(y) < IH / 2 - 0.05) surf.push(x, y, 0); }
+  W.lines.forEach(l => { l.geometry.dispose(); l.geometry = new THREE.BufferGeometry(); l.geometry.setAttribute("position", new THREE.Float32BufferAttribute(surf, 3)); l.visible = k > 0.3; });
+  W.pool.visible = k > 0.01;
+  const filmD = ID * FILL, side = gLocal.z > 0 ? 1 : -1;      // 下になっている面へ
+  W.film.scale.set(1, 1, filmD);
+  W.film.position.z = side > 0 ? ID / 2 - filmD : -ID / 2;
+  W.film.material.opacity = 0.85 * (1 - k);
+  W.film.visible = k < 0.99;
+  // 浮き玉: 水面にのって、少しずつ漂う
+  W.ballV += ((Math.sin(now / 1700) * 1.2 - W.ballS) * 0.6 - W.ballV * 0.8) * dt;
+  W.ballS = clamp(W.ballS + W.ballV * dt, -IW / 2 + 0.6, IW / 2 - 0.6);
+  const bs = W.ballS, bh = c + waveAt(bs) - 0.12;
+  let bx = bs * tx + bh * nx, by = bs * ty + bh * ny;
+  bx = clamp(bx, -IW / 2 + 0.3, IW / 2 - 0.3); by = clamp(by, -IH / 2 + 0.3, IH / 2 - 0.3);
+  W.ball.position.set(bx, by, 0);
+  W.ball.visible = k > 0.3;
+  // 泡: 水の中を水面へ向かってのぼる
+  for (const b of W.bubbles) {
+    if (b.d > c + waveAt(b.s) - 0.15 || !k) { b.s = (Math.random() - 0.5) * IW * 0.9; b.d = c - 1 - Math.random() * 5; b.z = (Math.random() - 0.5) * ID * 0.6; }
+    b.d += b.sp * dt;
+    let x = b.s * tx + b.d * nx, y = b.s * ty + b.d * ny;
+    b.m.visible = k > 0.3 && Math.abs(x) < IW / 2 - 0.2 && Math.abs(y) < IH / 2 - 0.2;
+    b.m.position.set(x, y, b.z);
+  }
+}
+let prevWaterIds = new Set();
+
+function setObject(name) {
+  currentObj = name;
+  phoneModel.visible = name === 'phone';
+  jelly.group.visible = name === 'jelly';
+  water.group.visible = name === 'water';
+  document.querySelectorAll('#objSeg button').forEach(b => b.classList.toggle('on', b.dataset.o === name));
+  store.obj = name; saveStore();
+}
+document.querySelectorAll('#objSeg button').forEach(b => b.onclick = () => setObject(b.dataset.o));
+addEventListener('keydown', e => { const m = { '1': 'phone', '2': 'jelly', '3': 'water' }[e.key]; if (m) setObject(m); });
+
+function updateObjects(dt, now) {
+  updateRotation(dt);
+  if (currentObj === 'jelly') { collectContacts(); updateJelly(dt); }
+  else if (currentObj === 'water') updateWater(dt, now);
+}
+
 // ───────── 両手（骨格から推測） ─────────
 // 手は「解剖の座標」（右手・cm）で作る: 原点＝手首、+Y＝指先の向き、+Z＝手の甲、-X＝親指側。
 // 左手は X を反転した鏡像。手全体は phone の子の Group に置き、行列でスマホのふちへ取り付ける。
@@ -464,7 +767,7 @@ const camDir = new THREE.Vector3(), phoneZ = new THREE.Vector3();
 const tgt = new THREE.Vector3(), relaxed = new THREE.Vector3();
 const wristW = new THREE.Vector3(), handBack = new THREE.Vector3(), armDir = new THREE.Vector3(), aS = new THREE.Vector3(), aE = new THREE.Vector3();
 let lastRegrip = 0, flipGlobal = false, handsInit = false;
-const REGRIP = 50 * Math.PI / 180;
+const REGRIP = 35 * Math.PI / 180;
 const PSI0 = 60 * Math.PI / 180;     // 手を立てる角度（手首を下へ）
 const THUMB_IN = 2.4, THUMB_UP = 0.5; // 親指の先は、つかむ場所から内側へ2.4cm・上へ0.5cm
 const HAND_BACK = 2.1, HAND_DOWN = 1.5;
@@ -535,8 +838,8 @@ function updateHands(dt, now) {
 
     // 親指: 表向きでタッチがあればその位置。なければ親指のある面の、ふちの内側で少し下
     const tr = THUMB.r[2] * 0.88;
-    if (!h.flipped && mine.length) tgt.set(mine[0].x, mine[0].y, HD + tr);
-    else tgt.set(-THUMB_IN, THUMB_UP * h.s, HD + tr).applyMatrix4(G0);
+    if (!h.flipped && mine.length) tgt.set(mine[0].x, mine[0].y, HD + tr - sinkDepth(true));
+    else tgt.set(-THUMB_IN, THUMB_UP * h.s, HD + tr - sinkDepth(false)).applyMatrix4(G0);
     tgt.applyMatrix4(Minv);
     relaxed.copy(THUMB.cmc).add(V(-1.2, 5.6, -3.0));
     tgt.lerp(relaxed, L);
@@ -557,8 +860,8 @@ function updateHands(dt, now) {
     h.fingers.forEach((F, i) => {
       const f = F.f, rt = f.r[2] * 0.9;
       const ft = fingerTouches[i];
-      if (ft) tgt.set(ft.x, ft.y, HD + rt);
-      else tgt.set(-f.reach, T2.copy(f.mcp).applyMatrix4(h.Arot).y, -(HD + rt)).applyMatrix4(G0);
+      if (ft) tgt.set(ft.x, ft.y, HD + rt - sinkDepth(true));
+      else tgt.set(-f.reach, T2.copy(f.mcp).applyMatrix4(h.Arot).y, -(HD + rt - sinkDepth(false))).applyMatrix4(G0);
       tgt.applyMatrix4(Minv);
       relaxed.copy(f.mcp).addScaledVector(f.dir, 4.6).add(V(0, 0, -3.2));
       tgt.lerp(relaxed, L);
@@ -590,6 +893,8 @@ function updateHands(dt, now) {
   }
 }
 
+setObject(store.obj || 'phone');
+
 // ───────── ループ ─────────
 let last = performance.now();
 function frame(now) {
@@ -599,13 +904,14 @@ function frame(now) {
   else qTarget.copy(qDrag);
   phone.quaternion.slerp(qTarget, 1 - Math.exp(-dt * 25));   // わずかになめらかに
   updateHands(dt, now);
+  updateObjects(dt, now);
   if (lastAngles) $('angles').textContent = `α ${lastAngles[0]}°　β ${lastAngles[1]}°　γ ${lastAngles[2]}°`;
   renderer.render(scene, camera);
 }
 requestAnimationFrame(frame);
 startPeer();
 
-window.__dbg = { setFromPhone, center, phone, hands, onTouches, get conn() { return conn; } };
+window.__dbg = { setFromPhone, center, phone, hands, onTouches, setObject, jelly, water, get conn() { return conn; } };
 </script>
 </body>
 </html>
