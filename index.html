@@ -375,12 +375,12 @@ const T1 = new THREE.Vector3(), T2 = new THREE.Vector3(), T3 = new THREE.Vector3
 // 全体の曲がり具合 θ を二分探索で決めてから、つけ根の向きで目標へ向ける。
 function solveChain(base, restDir, bendHint, target, lens, ratios, thMax, out) {
   const d = T1.subVectors(target, base), D = d.length();
-  const A = new THREE.Vector3().crossVectors(d, bendHint);
-  if (A.lengthSq() < 1e-6) A.crossVectors(restDir, bendHint);
-  A.normalize();
-  const u = restDir.clone().addScaledVector(A, -restDir.dot(A)).normalize();
-  const v = new THREE.Vector3().crossVectors(A, u);
-  if (v.dot(bendHint) < 0) v.negate();
+  // 曲げる平面＝「目標への向き」と「曲げたい向き」を含む平面。ふくらみは常に曲げたい向きの反対側に出る
+  //（指がスマホを突き抜けない）
+  const u = d.clone().normalize();
+  const v = bendHint.clone().addScaledVector(u, -bendHint.dot(u));
+  if (v.lengthSq() < 1e-6) v.copy(restDir).addScaledVector(u, -restDir.dot(u));
+  v.normalize();
   const shape = th => { let x = 0, y = 0, a = 0; const pts = [[0, 0]]; for (let k = 0; k < lens.length; k++) { a += ratios[k] * th; x += Math.cos(a) * lens[k]; y += Math.sin(a) * lens[k]; pts.push([x, y]); } return pts; };
   const reachAt = th => { const e = shape(th).at(-1); return Math.hypot(e[0], e[1]); };
   let th;
@@ -414,9 +414,7 @@ function makeHand(isLeft) {
   const armSegs = armMats.map((m, i) => makeSeg(arm, 2.0 + i * 0.13, 2.0 + (i + 1) * 0.13, m));
   const A = isLeft ? A_L : A_R;
   // つかむ座標での指のつけ根の t（指先の置き場所に使う）
-  const mcpT = FINGERS.map(f => f.mcp.clone().applyMatrix4(A).y);
-  const thumbT = V(-1.5, 2.8, 0).applyMatrix4(A).y;
-  return { isLeft, g, A, thenar, fingers, thumb, armSegs, mcpT, thumbT,
+  return { isLeft, g, A, Arot: new THREE.Matrix4(), s: 1, thenar, fingers, thumb, armSegs,
     theta: isLeft ? Math.PI : 0, lift: 0, liftTarget: 0, moving: false, flipped: false, ids: [] };
 }
 const hands = [makeHand(true), makeHand(false)];   // [左手, 右手]
@@ -467,6 +465,12 @@ const tgt = new THREE.Vector3(), relaxed = new THREE.Vector3();
 const wristW = new THREE.Vector3(), handBack = new THREE.Vector3(), armDir = new THREE.Vector3(), aS = new THREE.Vector3(), aE = new THREE.Vector3();
 let lastRegrip = 0, flipGlobal = false, handsInit = false;
 const REGRIP = 50 * Math.PI / 180;
+const PSI0 = 60 * Math.PI / 180;     // 手を立てる角度（手首を下へ）
+const THUMB_IN = 2.4, THUMB_UP = 0.5; // 親指の先は、つかむ場所から内側へ2.4cm・上へ0.5cm
+const HAND_BACK = 2.1, HAND_DOWN = 1.5;
+const BACK = new THREE.Matrix4();
+const thumbBend = new THREE.Vector3(), fingerBend = new THREE.Vector3();
+const TgW = new THREE.Vector3(), Rn = new THREE.Matrix4(), upL = new THREE.Vector3();
 
 function updateHands(dt, now) {
   // 画面（タッチ面）が手前か奥か（少しの幅を持たせて切りかえる）
@@ -478,6 +482,8 @@ function updateHands(dt, now) {
 
   const touchMode = now - lastTouchAt < 4000;
   assignTouches(flipGlobal);
+  upL.set(0, 1, 0).applyQuaternion(qInvPhone.copy(phone.quaternion).invert());   // 世界の上（スマホの座標）
+  upL.z = 0;
 
   for (const h of hands) {
     const other = hands[h.isLeft ? 1 : 0];
@@ -489,7 +495,9 @@ function updateHands(dt, now) {
       if (h.flipped !== flipGlobal && h.lift > 0.85) h.flipped = flipGlobal;
       if (mine.length && h.flipped === flipGlobal) {
         const cx = mine.reduce((s, t) => s + t.x, 0) / mine.length, cy = mine.reduce((s, t) => s + t.y, 0) / mine.length;
-        target = Math.atan2(cy, cx); h.liftTarget = 0;
+        // 親指で触れているときは、つかむ場所は親指の先より少し下（親指は下から斜め上へ伸びる）
+        const up = h.flipped ? 0 : -THUMB_UP;
+        target = Math.atan2(cy + upL.y * up, cx + upL.x * up); h.liftTarget = 0;
       } else { target = ideal; h.liftTarget = 1; }
       h.moving = false;
     } else {
@@ -513,17 +521,30 @@ function updateHands(dt, now) {
     Tg.crossVectors(Zg, N);
     G0.makeBasis(N, Tg, Zg).setPosition(P);                                    // ふちに触れている位置
     Gm.copy(G0).setPosition(P.clone().addScaledVector(N, L * 3.4).addScaledVector(Zg, L * 0.7));   // 持ちかえ中は外へ離れる
-    h.g.matrix.multiplyMatrices(Gm, h.A); h.g.matrixWorldNeedsUpdate = true;
+    // 手首は下に。ふちに沿う向き t が世界の上を向いているかを見て、ふちの法線のまわりに手を回す
+    // （手首が下・手前へ、指のつけ根が上・向こうへ。親指は下から斜め上＝左手2時・右手10時の向きになる）
+    TgW.copy(Tg).applyQuaternion(phone.quaternion);
+    const sUp = Math.max(-1, Math.min(1, TgW.y * 2.5));
+    h.s += (sUp - h.s) * (1 - Math.exp(-dt * 10));
+    Rn.makeRotationX(PSI0 * h.s);
+    // 指のつけ根が画面の表へ出ないよう少し向こうへ、親指が伸びるよう少し下へ
+    BACK.makeTranslation(0, -HAND_DOWN * h.s, -HAND_BACK);
+    h.Arot.multiplyMatrices(Rn, h.A).premultiply(BACK);
+    h.g.matrix.multiplyMatrices(Gm, h.Arot); h.g.matrixWorldNeedsUpdate = true;
     Minv.copy(h.g.matrix).invert();
 
-    // 親指: 表向きでタッチがあればその位置。なければ親指のある面の、ふちの少し内側
+    // 親指: 表向きでタッチがあればその位置。なければ親指のある面の、ふちの内側で少し下
     const tr = THUMB.r[2] * 0.88;
     if (!h.flipped && mine.length) tgt.set(mine[0].x, mine[0].y, HD + tr);
-    else tgt.set(-1.5, h.thumbT, HD + tr).applyMatrix4(G0);
+    else tgt.set(-THUMB_IN, THUMB_UP * h.s, HD + tr).applyMatrix4(G0);
     tgt.applyMatrix4(Minv);
     relaxed.copy(THUMB.cmc).add(V(-1.2, 5.6, -3.0));
     tgt.lerp(relaxed, L);
-    const tv = solveChain(THUMB.cmc, THUMB.dir, THUMB_BEND, tgt, THUMB.len, [0.25, 0.6, 0.85], 1.4, h.thumb.pts);
+    // 親指は画面の面に向かって曲がる（画面の上を弧を描いてまたぐ）
+    thumbBend.set(0, 0, h.flipped ? 1 : -1).transformDirection(Minv);
+    // ほかの指は向こう側の面に向かって曲がる（スマホの裏を包む）。持ちかえ中は手のひら側へ
+    fingerBend.set(0, 0, h.flipped ? -1 : 1).transformDirection(Minv).lerp(FINGER_BEND, L).normalize();
+    const tv = solveChain(THUMB.cmc, THUMB.dir, thumbBend, tgt, THUMB.len, [0.25, 0.6, 0.85], 1.4, h.thumb.pts);
     h.thumb.segs.forEach((s, k) => s.set(h.thumb.pts[k], h.thumb.pts[k + 1]));
     placeNail(h.thumb.nail, h.thumb.pts[2], h.thumb.pts[3], tv.clone().negate(), tr);
 
@@ -537,11 +558,11 @@ function updateHands(dt, now) {
       const f = F.f, rt = f.r[2] * 0.9;
       const ft = fingerTouches[i];
       if (ft) tgt.set(ft.x, ft.y, HD + rt);
-      else tgt.set(-f.reach, h.mcpT[i], -(HD + rt)).applyMatrix4(G0);
+      else tgt.set(-f.reach, T2.copy(f.mcp).applyMatrix4(h.Arot).y, -(HD + rt)).applyMatrix4(G0);
       tgt.applyMatrix4(Minv);
       relaxed.copy(f.mcp).addScaledVector(f.dir, 4.6).add(V(0, 0, -3.2));
       tgt.lerp(relaxed, L);
-      const v = solveChain(f.mcp, f.dir, FINGER_BEND, tgt, f.len, [0.45, 1.0, 0.75], 1.85, F.pts);
+      const v = solveChain(f.mcp, f.dir, fingerBend, tgt, f.len, [0.45, 1.0, 0.75], 1.85, F.pts);
       F.segs.forEach((s, k) => s.set(F.pts[k], F.pts[k + 1]));
       placeNail(F.nail, F.pts[2], F.pts[3], v.clone().negate(), rt);
     });
